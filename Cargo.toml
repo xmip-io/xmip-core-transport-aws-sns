@@ -3,7 +3,7 @@ name = "xmip-core-transport-aws-sns"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-aws-sns"
+repository = "https://github.com/xmip-io/xmip-core-transport-aws-sns"
 description = "Amazon SNS transport: the Query API signed by Signature Version 4, its mechanism's module's — publish a Stream as a message to a topic, and receive as the HTTP endpoint a subscription delivers to, confirming itself and taking each notification as a Stream — a topic ARN is a Location. A xmip-core-transport technology."
 publish.workspace = true
 
