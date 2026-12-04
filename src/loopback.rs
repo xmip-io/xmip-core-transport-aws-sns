@@ -22,20 +22,22 @@ pub const LOOPBACK_TOPIC: &str = "arn:aws:sns:eu-north-1:123456789012:loopback";
 impl SnsTransport {
     /// Both ends on this machine: the session stands in for SNS on an
     /// ephemeral local port, the subscription's endpoint listens on
-    /// another, one topic and one credential, the loopback timeout on
-    /// every side.
+    /// another, one topic and one access key ID the near end signs as, the
+    /// loopback timeout on every side. The far end takes every request
+    /// until it is handed what admits one ([`SnsTransport::admitting`]).
     #[must_use]
     pub fn loopback() -> Self {
         Self::new("http://127.0.0.1:0", "eu-north-1", LOOPBACK_TOPIC)
-            .with_credentials("AKID", "secret")
+            .with_access_key("AKID")
             .timing_out_after(LOOPBACK_TIMEOUT)
     }
 
-    /// A fresh near end aimed at the session at `address`, with this
-    /// transport's credentials and topic.
+    /// A fresh near end aimed at the session at `address`, signing as this
+    /// transport does, about its topic.
     fn aimed_at(&self, address: &str) -> Self {
-        let near = Self::new(format!("http://{address}"), &self.region, &self.topic_arn)
-            .with_credentials(&self.access_key, &self.secret_key);
+        let mut near = Self::new(format!("http://{address}"), &self.region, &self.topic_arn)
+            .with_access_key(&self.access_key);
+        near.presenting.clone_from(&self.presenting);
         match self.timeout {
             Some(timeout) => near.timing_out_after(timeout),
             None => near,

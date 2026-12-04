@@ -10,16 +10,21 @@
 
 use std::time::Duration;
 
+use transport::Presenting;
 use transport::error::Result;
 
 use aws::query::{self, text};
-use aws::sigv4::{self, Signer};
+use aws::signing::Signer;
 use http::endpoint::{Connections, Offer};
 use net::Endpoint;
 use net::http::{Request, Response};
 
 /// The Query API version every request names.
 pub const VERSION: &str = "2010-03-31";
+
+/// The service both ends sign and admit a request for, the scope's second
+/// half beside the region.
+pub const SERVICE: &str = "sns";
 
 pub struct Client {
     endpoint: Endpoint,
@@ -32,14 +37,23 @@ pub struct Client {
 
 impl Client {
     /// Speak to the SNS endpoint at `endpoint` — `http://host:port` or
-    /// `https://host:port` — in `region`, signing as `access_key`.
+    /// `https://host:port` — in `region`, each request signed by the
+    /// identity `presenting` holds, for `access_key` where it is the
+    /// Location's own secret; unsigned where none is handed.
     ///
     /// # Errors
     /// Where `endpoint` is not an HTTP URL.
-    pub fn new(endpoint: &str, region: &str, access_key: &str, secret_key: &str) -> Result<Self> {
+    pub fn new(
+        endpoint: &str,
+        region: &str,
+        access_key: &str,
+        presenting: Option<Presenting>,
+    ) -> Result<Self> {
+        let endpoint = Endpoint::parse(endpoint)?;
+        let signer = http::signed::Signer::new(presenting, access_key, &endpoint, "aws-sns");
         Ok(Self {
-            endpoint: Endpoint::parse(endpoint)?,
-            signer: Signer::new("sns", region, access_key, secret_key),
+            endpoint,
+            signer: Signer::new(SERVICE, region, signer),
             timeout: None,
             connections: Connections::new(),
         })
@@ -79,7 +93,7 @@ impl Client {
             ("Message", body),
         ];
         let request = query::request("/", &parameters).header("Host", &self.endpoint.authority());
-        let signed = self.signer.sign(request, &sigv4::now());
+        let signed = self.signer.sign(request)?;
         let answer = self.call(&self.endpoint, &signed)?;
         Ok(codec::xml::text(answer.text()?, "MessageId")?.unwrap_or_default())
     }
@@ -111,23 +125,31 @@ mod tests {
     use super::*;
     use crate::session::{Event, Session};
     use std::assert_matches;
+    use std::sync::Arc;
+    use transport::secured::Kept;
     use transport::socket;
+    use xcore::SecretKind;
 
     const TOPIC: &str = "arn:aws:sns:eu-north-1:123456789012:orders";
 
+    /// Both ends sign and admit by the capability's stand-in (ADR-0068).
     #[test]
     fn the_two_calls_reach_a_session_and_come_back_shaped_as_sns_shapes_them() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
+        let (kept, secret) = (Arc::new(Kept::default()), Kept::drawn());
+        kept.set("partner-x.sns", SecretKind::Password, &secret);
+        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", &secret);
         let far_end = std::thread::spawn(move || {
-            let mut session = Session::new("eu-north-1", "AKID", "secret")
-                .timing_out_after(Duration::from_secs(2));
+            let mut session =
+                Session::new("eu-north-1", Some(gate)).timing_out_after(Duration::from_secs(2));
             let events: Vec<Event> = (0..4)
                 .map(|_| session.serve_one(&listener).expect("served"))
                 .collect();
             (session, events)
         });
         let endpoint = format!("http://{address}");
-        let client = Client::new(&endpoint, "eu-north-1", "AKID", "secret")
+        let presenting = kept.presenting_in("partner-x.sns", aws::signing::OWN);
+        let client = Client::new(&endpoint, "eu-north-1", "AKID", Some(presenting))
             .expect("endpoint")
             .timing_out_after(Duration::from_secs(2));
         let id = client.publish(TOPIC, b"UNA:+.? '").expect("published");
@@ -161,7 +183,7 @@ mod tests {
 
     #[test]
     fn what_is_not_a_message_body_or_an_endpoint_is_refused_before_a_wire_is_touched() {
-        let client = Client::new("http://127.0.0.1:1", "r", "a", "s").expect("endpoint");
+        let client = Client::new("http://127.0.0.1:1", "r", "a", None).expect("endpoint");
         let refused = client.publish(TOPIC, b"\x00").expect_err("not text");
         assert!(!refused.retryable);
         assert!(refused.message.contains("U+0000"));
@@ -176,7 +198,7 @@ mod tests {
             "{refused}"
         );
         assert!(refused.message.contains("UTF-8"), "{refused}");
-        assert!(Client::new("sns.local", "r", "a", "s").is_err());
+        assert!(Client::new("sns.local", "r", "a", None).is_err());
         assert!(
             !client
                 .confirm("sns.local/?x")

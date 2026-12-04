@@ -20,11 +20,16 @@
 //! ```
 //!
 //! The endpoint and HTTP itself come from the http technology, the
-//! percent-encoding from `net`; the Query API and Signature Version 4 from
-//! the AWS crate, the flat XML scan from the capability (ADR-0044). Until
-//! 2026-09-14 the Query API and the signer came from the aws-sqs technology,
-//! a sideways import the record forbids; what AWS speaks is shared through
-//! the AWS crate (the owner's ruling of 2026-09-22).
+//! percent-encoding from `net`; the Query API and what Signature Version 4
+//! asks of a request from the AWS crate, the flat XML scan from the
+//! capability (ADR-0044). Each publish is signed by the presenter of the
+//! identity the Location is handed — xmip-core-authenticate-aws-sigv4's,
+//! handed in by the build — and a far end admits through the admission it
+//! is handed (`http::signed`; ADR-0068, amendment 2026-12-04): nothing here
+//! computes a signature. Until 2026-09-14 the Query API and the signer came
+//! from the aws-sqs technology, a sideways import the record forbids; what
+//! AWS speaks is shared through the AWS crate (the owner's ruling of
+//! 2026-09-22). Until 2026-12-04 the signer was `aws::sigv4`, both sides.
 //!
 //! A payload is bytes (ADR-0038, amendment 2026-09-26), and SNS carries a
 //! message as text — one to 256 KiB of the characters XML permits, UTF-8.
@@ -59,6 +64,8 @@ pub mod subscription;
 #[cfg(feature = "default")]
 use std::net::TcpListener;
 #[cfg(feature = "default")]
+use std::sync::Arc;
+#[cfg(feature = "default")]
 use std::time::Duration;
 
 #[cfg(feature = "default")]
@@ -73,6 +80,8 @@ use net::ceiling;
 pub use session::{Event, Session};
 #[cfg(feature = "default")]
 pub use subscription::Delivery;
+#[cfg(feature = "default")]
+use transport::admit::Admit;
 #[cfg(feature = "default")]
 use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
@@ -96,7 +105,6 @@ pub struct SnsTransport {
     region: String,
     topic_arn: String,
     access_key: String,
-    secret_key: String,
     bind: String,
     timeout: Option<Duration>,
     /// The connections kept to the service, shared by every client this
@@ -105,10 +113,13 @@ pub struct SnsTransport {
     /// The subscription's listener a Receive Location keeps, and the
     /// connections SNS keeps on it.
     inbound: Inbound,
-    /// The secret a Location names, the secret access key a publish is
-    /// signed with, read at each publish (ADR-0019, amendment 2026-10-29;
-    /// ADR-0015, amendment 2026-11-25); `secret_key` where it names none.
-    secret: Option<transport::Secured>,
+    /// The identity each publish is signed by, the secret a Location names
+    /// read at each publish (ADR-0019, amendment 2026-10-29; ADR-0015,
+    /// amendment 2026-11-25); unsigned where none is handed.
+    presenting: Option<transport::Presenting>,
+    /// What the far end this transport stands admits each request
+    /// through; none takes every request.
+    admit: Option<Arc<dyn Admit>>,
 }
 
 #[cfg(feature = "default")]
@@ -123,20 +134,28 @@ impl SnsTransport {
             region: region.to_string(),
             topic_arn: topic_arn.to_string(),
             access_key: String::new(),
-            secret_key: String::new(),
             bind: "127.0.0.1:0".to_string(),
             timeout: None,
             connections: Connections::new(),
             inbound: Inbound::new(),
-            secret: None,
+            presenting: None,
+            admit: None,
         }
     }
 
-    /// Sign as this access key.
+    /// Sign as this access key ID.
     #[must_use]
-    pub fn with_credentials(mut self, access_key: &str, secret_key: &str) -> Self {
+    pub fn with_access_key(mut self, access_key: &str) -> Self {
         self.access_key = access_key.to_string();
-        self.secret_key = secret_key.to_string();
+        self
+    }
+
+    /// The far end this transport stands ([`SnsTransport::session`])
+    /// admits each request through `admit`; one handed none takes every
+    /// request, as an open topic does.
+    #[must_use]
+    pub fn admitting(mut self, admit: Arc<dyn Admit>) -> Self {
+        self.admit = Some(admit);
         self
     }
 
@@ -148,22 +167,15 @@ impl SnsTransport {
         self
     }
 
-    /// The client this transport publishes through, signing with the secret
-    /// the Location names as it is set now.
+    /// The client this transport publishes through, signing by the identity
+    /// it is handed, its secret read as each publish is signed.
     ///
     /// # Errors
-    /// Where the endpoint is not an HTTP URL, or the Location's secret is
-    /// not set, cannot be read or is no password
-    /// (`transport::secured::presented`).
+    /// Where the endpoint is not an HTTP URL. A publish's signing fails as
+    /// it is made, in words (`http::signed::Signer::sign`).
     pub fn client(&self) -> Result<Client> {
-        let secret_key =
-            transport::secured::presented(self.secret.as_ref(), &self.secret_key, "aws-sns")?;
-        self.signing_with(&secret_key)
-    }
-
-    /// The client signing with `secret_key`.
-    fn signing_with(&self, secret_key: &str) -> Result<Client> {
-        let client = Client::new(&self.endpoint, &self.region, &self.access_key, secret_key)?;
+        let presenting = self.presenting.clone();
+        let client = Client::new(&self.endpoint, &self.region, &self.access_key, presenting)?;
         let client = client.sharing(self.connections.clone());
         Ok(match self.timeout {
             Some(timeout) => client.timing_out_after(timeout),
@@ -171,11 +183,12 @@ impl SnsTransport {
         })
     }
 
-    /// A far end that holds this transport's credentials, for a test or the
-    /// System Tests to run on loopback.
+    /// A far end that admits each request through what this transport is
+    /// handed ([`SnsTransport::admitting`]), for a test or the System Tests
+    /// to run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(&self.region, &self.access_key, &self.secret_key);
+        let session = Session::new(&self.region, self.admit.clone());
         match self.timeout {
             Some(timeout) => session.timing_out_after(timeout),
             None => session,
@@ -218,8 +231,7 @@ impl SnsTransport {
             // The confirmation is unsigned: a Receive Location is connected
             // to, and presents no secret, as HTTP's does not.
             Delivery::Confirmation { subscribe_url, .. } => {
-                self.signing_with(&self.secret_key)?
-                    .confirm(&subscribe_url)?;
+                self.client()?.confirm(&subscribe_url)?;
                 Ok(None)
             }
             Delivery::Other(_) => Ok(None),
@@ -302,6 +314,13 @@ impl Configured for SnsTransport {
     const SETTINGS: &'static Settings = declaration::SETTINGS;
     const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
 
+    /// Signature Version 4 goes in `Authorization`.
+    const FRAMES: &'static [transport::Frame] = aws::signing::FRAMES;
+
+    /// The Location's own secret is a secret access key, signing each
+    /// request by Signature Version 4.
+    const OWN: &'static [transport::Form] = aws::signing::OWN;
+
     /// The `topic_arn` setting: the address names only the endpoint.
     fn own_target(_address: &str) -> &str {
         transport::destination::OWN
@@ -326,9 +345,9 @@ impl Configured for SnsTransport {
 
     /// The secret access key the Location's secret holds, signed with at
     /// each publish as its `access_key_id`; refused where it names none.
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        let secret = aws::access_key::signing_as(&self.access_key, secret)?;
-        self.secret = Some(secret);
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        let presenting = aws::access_key::signing_as(&self.access_key, presenting)?;
+        self.presenting = Some(presenting);
         Ok(self)
     }
 
@@ -360,14 +379,24 @@ mod tests {
     use aws::query::refusal;
     use std::assert_matches;
     use transport::loopback::Loopback;
+    use transport::secured::Kept;
     use xcore::settings::Applies;
 
     const TOPIC: &str = "arn:aws:sns:eu-north-1:123456789012:orders";
 
+    /// Both ends of one topic, the near end presenting `secret` by the
+    /// capability's stand-in and the far end admitting what it presents
+    /// (ADR-0068).
     fn node(endpoint: &str, secret: &str) -> SnsTransport {
+        let kept = Arc::new(Kept::default());
+        kept.set("partner-x.sns", xcore::SecretKind::Password, secret);
+        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", secret);
         SnsTransport::new(endpoint, "eu-north-1", TOPIC)
-            .with_credentials("AKID", secret)
+            .with_access_key("AKID")
+            .admitting(gate)
             .timing_out_after(Duration::from_secs(2))
+            .presenting(kept.presenting_in("partner-x.sns", aws::signing::OWN))
+            .expect("presents its secret")
     }
 
     #[test]
@@ -654,8 +683,6 @@ mod tests {
     /// amendment 2026-11-25).
     #[test]
     fn a_location_signs_with_the_secret_it_names_as_its_access_key_id() {
-        use std::sync::Arc;
-        use transport::secured::Kept;
         use xcore::settings::Given;
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
@@ -670,7 +697,7 @@ mod tests {
         let near = SnsTransport::open(&endpoint, Applies::Send, &given)
             .expect("built")
             .timing_out_after(Duration::from_secs(2))
-            .secured_by(kept.secured("partner-x.sns"))
+            .presenting(kept.presenting_in("partner-x.sns", SnsTransport::OWN))
             .expect("presents its secret");
         let unset = near.send("", b"UNA").expect_err("not set");
         assert!(
@@ -679,8 +706,9 @@ mod tests {
         );
 
         kept.set("partner-x.sns", xcore::SecretKind::Password, &drawn);
-        let mut far = Session::new("eu-north-1", "AKIDPROBE", &drawn)
-            .timing_out_after(Duration::from_secs(2));
+        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
+        let mut far =
+            Session::new("eu-north-1", Some(gate)).timing_out_after(Duration::from_secs(2));
         let far_end = std::thread::spawn(move || far.serve_one(&listener).expect("served"));
         near.send("", b"UNA").expect("signed with the secret");
         assert_matches!(
@@ -689,7 +717,7 @@ mod tests {
         );
 
         let unnamed = SnsTransport::open(&endpoint, Applies::Send, &given[..2]).expect("built");
-        let Err(refused) = unnamed.secured_by(kept.secured("partner-x.sns")) else {
+        let Err(refused) = unnamed.presenting(kept.presenting("partner-x.sns")) else {
             panic!("no access key ID to sign as");
         };
         assert!(!refused.retryable);

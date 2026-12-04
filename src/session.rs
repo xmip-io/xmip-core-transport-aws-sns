@@ -2,24 +2,27 @@
 //! the System Tests put on loopback.
 //!
 //! Not SNS. One session holds the messages published to every topic it is
-//! asked about in memory, verifies every `Publish` against one credential,
-//! and answers in the shapes SNS answers — the message id, the subscription
-//! ARN, the error with its code. A `ConfirmSubscription` arrives unsigned
+//! asked about in memory, admits every `Publish` through the admission it
+//! is handed — the mechanism's inward side, or the capability's stand-in
+//! in a test (ADR-0068) — and answers in the shapes SNS answers — the
+//! message id, the subscription ARN, the error with its code. One handed
+//! none takes every request. A `ConfirmSubscription` arrives unsigned
 //! with its token in the query, as the `SubscribeURL` SNS hands out carries
 //! it. Delivering to an endpoint is [`Session::deliver`], which a test
 //! calls where SNS would push on its own.
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::Duration;
 
 use transport::Taken;
+use transport::admit::Admit;
 use transport::error::Result;
 
-use crate::client::VERSION;
+use crate::client::{SERVICE, VERSION};
 use crate::subscription::{self, Delivery};
 use aws::query::{self, parameter};
-use aws::sigv4::Signer;
 use codec::percent::encode;
 use http::server;
 use net::http::{Request, Response};
@@ -40,18 +43,22 @@ pub enum Event {
 }
 
 pub struct Session {
-    signer: Signer,
+    region: String,
+    /// What admits each signed request; none takes every one.
+    admit: Option<Arc<dyn Admit>>,
     topics: BTreeMap<String, Vec<(String, String)>>,
     next: usize,
     timeout: Option<Duration>,
 }
 
 impl Session {
-    /// Answer requests signed in `region` as `access_key` with `secret_key`.
+    /// Answer requests signed in `region`, each admitted through `admit`
+    /// where one is handed, every one taken where none is.
     #[must_use]
-    pub fn new(region: &str, access_key: &str, secret_key: &str) -> Self {
+    pub fn new(region: &str, admit: Option<Arc<dyn Admit>>) -> Self {
         Self {
-            signer: Signer::new("sns", region, access_key, secret_key),
+            region: region.to_string(),
+            admit,
             topics: BTreeMap::new(),
             next: 1,
             timeout: None,
@@ -115,7 +122,11 @@ impl Session {
         if request.query_value("Action") == Some("ConfirmSubscription") {
             return Self::confirm(request);
         }
-        if let Err(failure) = self.signer.verify(request) {
+        let admitted = self
+            .admit
+            .as_ref()
+            .map(|admit| aws::signing::admitted(admit.as_ref(), SERVICE, &self.region, request));
+        if let Some(Err(failure)) = admitted {
             return refused(403, "SignatureDoesNotMatch", &failure.message);
         }
         let parameters = query::parameters(request);
@@ -206,19 +217,40 @@ fn refused(status: u16, code: &str, message: &str) -> (Event, Response) {
 mod tests {
     use super::*;
 
-    const AT: &str = "20260910T000000Z";
     const TOPIC: &str = "arn:aws:sns:eu-north-1:123456789012:orders";
+
+    /// `request` signed as the stand-in mechanism signs by `secret`
+    /// (`transport::stand_in`; ADR-0068).
+    fn signed_by(request: Request, secret: &str) -> Request {
+        let said = format!("{} {secret}", aws::signing::SCHEME);
+        request
+            .header("Host", "sns.local")
+            .header("Authorization", &said)
+    }
 
     fn signed(parameters: &[(&str, &str)]) -> Request {
         let mut all = vec![("Version", VERSION), ("TopicArn", TOPIC)];
         all.extend_from_slice(parameters);
-        Signer::new("sns", "r", "AKID", "secret")
-            .sign(query::request("/", &all).header("Host", "sns.local"), AT)
+        signed_by(query::request("/", &all), "secret")
+    }
+
+    #[test]
+    fn a_session_handed_no_admission_takes_every_request() {
+        let mut open = Session::new("r", None);
+        let all = [
+            ("Version", VERSION),
+            ("TopicArn", TOPIC),
+            ("Action", "Publish"),
+            ("Message", "a"),
+        ];
+        let (_, response) = open.answer(&query::request("/", &all));
+        assert_eq!(response.status, 200);
     }
 
     #[test]
     fn a_session_answers_in_snss_shapes_and_refuses_a_bad_signature() {
-        let mut session = Session::new("r", "AKID", "secret");
+        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", "secret");
+        let mut session = Session::new("r", Some(gate));
         let (event, response) =
             session.answer(&signed(&[("Action", "Publish"), ("Message", "a<b")]));
         assert_eq!(response.status, 200);
@@ -242,8 +274,7 @@ mod tests {
         assert_eq!(event, Event::Refused("InvalidParameter".to_string()));
         let (_, response) = session.answer(&signed(&[("Action", "Subscribe")]));
         assert_eq!(response.status, 400);
-        let other = Signer::new("sns", "r", "AKID", "wrong")
-            .sign(query::request("/", &[]).header("Host", "sns.local"), AT);
+        let other = signed_by(query::request("/", &[]), "wrong");
         let (event, response) = session.answer(&other);
         assert_eq!(event, Event::Refused("SignatureDoesNotMatch".to_string()));
         assert_eq!(response.status, 403);
@@ -251,7 +282,8 @@ mod tests {
 
     #[test]
     fn a_confirmation_arrives_unsigned_with_its_token_and_is_answered_with_an_arn() {
-        let mut session = Session::new("r", "AKID", "secret");
+        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", "secret");
+        let mut session = Session::new("r", Some(gate));
         let url = Session::subscribe_url("http://sns.local", TOPIC);
         let confirm = Request::new("GET", "/")
             .query("Action", "ConfirmSubscription")

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/IlleNilsson/xmip-core-transport-aws-sns"
-description = "Amazon SNS transport: Signature Version 4 over the Query API — publish a Stream as a message to a topic, and receive as the HTTP endpoint a subscription delivers to, confirming itself and taking each notification as a Stream — a topic ARN is a Location. A xmip-core-transport technology."
+description = "Amazon SNS transport: the Query API signed by Signature Version 4, its mechanism's module's — publish a Stream as a message to a topic, and receive as the HTTP endpoint a subscription delivers to, confirming itself and taking each notification as a Stream — a topic ARN is a Location. A xmip-core-transport technology."
 publish.workspace = true
 
 [lib]
@@ -25,11 +25,14 @@ http = { workspace = true, optional = true }
 # Percent-encoding (RFC 3986), written once for the estate, HTTP/1.1 on the
 # wire (`net::http`) and the URL an endpoint is (`net::Endpoint`).
 net = { workspace = true, optional = true }
-# Signature Version 4 and the Query API. They came from the aws-sqs
-# technology until 2026-09-14; a technology never imports a sibling for
-# them, and what AWS speaks is the AWS crate's (ADR-0044, the owner's
-# ruling of 2026-09-22). Its declaration alone where this crate is
-# (`access_key::ACCESS_KEY_ID`).
+# What Signature Version 4 asks of a request and its scope
+# (`aws::signing`), and the Query API, the signature itself the
+# mechanism's module's, reached through the presenting and admitting
+# traits (ADR-0068). They came from the aws-sqs technology until
+# 2026-09-14, the signer from the AWS crate until 2026-12-04; a technology
+# never imports a sibling for them, and what AWS speaks is the AWS
+# crate's (ADR-0044, the owner's ruling of 2026-09-22). Its declaration
+# alone where this crate is (`access_key::ACCESS_KEY_ID`).
 aws = { workspace = true, default-features = false }
 # The flat XML the Query API answers in, read by local name (`codec::xml`).
 codec = { workspace = true, optional = true }
@@ -37,9 +40,12 @@ codec = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
-# A Location's secret held in memory for the tests, from the capability's
-# test support and never a production build (ADR-0044).
+# A Location's secret held in memory for the tests, presented by the
+# capability's stand-in, and never a production build (ADR-0044).
 transport = { workspace = true, features = ["test-support"] }
+# The stand-in's far end, which admits what it presents
+# (`http::fixture::admitting`).
+http = { workspace = true, features = ["test-support"] }
 
 [features]
 # The code and its declaration: the transport guide's "The declaration",

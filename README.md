@@ -4,7 +4,13 @@ Amazon SNS transport: Signature Version 4 over the Query API — publish a Strea
 
 A Send Location publishes to the topic its `topic_arn` setting names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as that topic, its address naming only the endpoint. A target naming another topic ARN still wins (ADR-0064, amendment 2026-11-10).
 
-Signature Version 4 and the Query API come from [xmip-core-transport-aws](https://github.com/IlleNilsson/xmip-core-transport-aws), where every AWS technology shares what AWS speaks over HTTP (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/IlleNilsson/xmip-core-transport-http).
+Nothing here computes a signature (ADR-0068, amendment 2026-12-04; the owner, 2026-12-04: *Each authentication should be in its module aka repo*):
+
+- **A Send Location** signs each publish by the presenter of the identity it is handed — [xmip-core-authenticate-aws-sigv4](https://github.com/IlleNilsson/xmip-core-authenticate-aws-sigv4)'s, handed in by the build — through `http::signed`, under the `sns` scope (`client::SERVICE`). It presents in `Authorization` (`Configured::FRAMES`), its own secret as a secret access key (`Configured::OWN`). A Location handed no identity publishes unsigned, as an anonymous client does.
+- **The far end** (`Session`, `SnsTransport::admitting`) hands each publish to the admission it is handed — the mechanism's inward side behind the gates, built where it is linked — and answers a refusal `403 SignatureDoesNotMatch` in the mechanism's words. One handed none takes every request, as an open topic does; a confirmation is never signed.
+- **This crate's tests** sign and admit by the transport capability's stand-in (`http::fixture::admitting`); Signature Version 4 is tested in its module.
+
+Until 2026-12-04 the signer was `aws::sigv4`, both sides. What AWS speaks over HTTP beside it, the Query API among it, comes from [xmip-core-transport-aws](https://github.com/IlleNilsson/xmip-core-transport-aws), where every AWS technology shares it (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/IlleNilsson/xmip-core-transport-http).
 
 A Send Location publishes as the access key ID its `access_key_id` setting names, with the secret access key its `secret` holds: a `password` secret kept in the Administration Database and never in configuration, read at each publish, so one set or replaced reaches the next without a restart (ADR-0019, amendment 2026-10-29; ADR-0015, amendment 2026-11-25). A Location naming a secret and no `access_key_id` is refused as the node starts: Signature Version 4 names the access key ID with every signature (`aws::access_key`). A Receive Location is delivered to and presents nothing; its confirmation is the one unsigned call.
 
