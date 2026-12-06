@@ -1,32 +1,45 @@
 # xmip-core-transport-aws-sns
 
-Amazon SNS transport: Signature Version 4 over the Query API — publish a Stream as a message to a topic, and receive as the HTTP endpoint a subscription delivers to, confirming itself and taking each notification as a Stream — a topic ARN is a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+Amazon SNS (Simple Notification Service) transport: a topic, and subscriptions that deliver what is published to it. One message is one Stream, its id kept beside it. A Send Location publishes a Stream as one message to a topic, over the Query API signed by Signature Version 4; a Receive Location is the HTTP endpoint a subscription delivers to: it confirms the subscription SNS offers it by fetching the URL SNS sends, then takes each notification as a Stream. A topic's ARN (Amazon Resource Name) is a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A Send Location publishes to the topic its `topic_arn` setting names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as that topic, its address naming only the endpoint. A target naming another topic ARN still wins (ADR-0064, amendment 2026-11-10).
+The Query API and what Signature Version 4 asks of a request come from [xmip-core-transport-aws](https://github.com/xmip-io/xmip-core-transport-aws), the home of what AWS (Amazon Web Services) speaks over HTTP (ADR-0044, amendment 2026-09-24); the endpoint and HTTP itself from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
 
-Nothing here computes a signature (ADR-0068, amendment 2026-12-04; the owner, 2026-12-04: *Each authentication should be in its module aka repo*):
+## Sending and receiving
 
-- **A Send Location** signs each publish by the presenter of the identity it is handed — [xmip-core-authenticate-aws-sigv4](https://github.com/xmip-io/xmip-core-authenticate-aws-sigv4)'s, handed in by the build — through `http::signed`, under the `sns` scope (`client::SERVICE`). It presents in `Authorization` (`Configured::FRAMES`), its own secret as a secret access key (`Configured::OWN`). A Location handed no identity publishes unsigned, as an anonymous client does.
-- **The far end** (`Session`, `SnsTransport::admitting`) hands each publish to the admission it is handed — the mechanism's inward side behind the gates, built where it is linked — and answers a refusal `403 SignatureDoesNotMatch` in the mechanism's words. One handed none takes every request, as an open topic does; a confirmation is never signed.
-- **This crate's tests** sign and admit by the transport capability's stand-in (`http::fixture::admitting`); Signature Version 4 is tested in its module.
+A Send Location publishes to the topic its `topic_arn` setting names, its address naming only the endpoint (`Configured::own_target` is `transport::destination::OWN`, read through `transport::destination::named`); a target naming another topic ARN still wins (ADR-0064, amendment 2026-11-10). Requests go on connections kept between them (`http::endpoint::Connections`, offering HTTP/1.1). SNS is handed no deduplication key with a publish, so a send is at least once.
 
-Until 2026-12-04 the signer was `aws::sigv4`, both sides. What AWS speaks over HTTP beside it, the Query API among it, comes from [xmip-core-transport-aws](https://github.com/xmip-io/xmip-core-transport-aws), where every AWS technology shares it (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
+A Stream is bytes and SNS carries a message as text, one to 256 KiB of the characters XML permits, UTF-8 (ADR-0038, amendment 2026-09-26): the transport takes and hands up bytes, and turns them into text only on the wire. A payload that is not that text, or is over the ceiling (`ceiling`), is refused at publish with the reason, never replaced (`aws::query::refusal`).
 
-A Send Location publishes as the access key ID its `access_key_id` setting names, with the secret access key its `secret` holds: a `password` secret kept in the Administration Database and never in configuration, read at each publish, so one set or replaced reaches the next without a restart (ADR-0019, amendment 2026-10-29; ADR-0015, amendment 2026-11-25). A Location naming a secret and no `access_key_id` is refused as the node starts: Signature Version 4 names the access key ID with every signature (`aws::access_key`). A Receive Location is delivered to and presents nothing; its confirmation is the one unsigned call.
+A Receive Location keeps its listener at its `listen` address, bound as its transport is opened (`Configured::listening`), and the connections SNS keeps open on it (`http::inbound::Inbound`): each receive takes the next request from whichever connection posts first. A `SubscriptionConfirmation` is the handshake, not a Stream: it is answered at once and confirmed by fetching its `SubscribeURL`. Any other request that is no delivery is answered at once and its caller turned away; the receive goes on for the other connections (ADR-0018, amendment 2026-11-13). The origin URI is the topic ARN, its fragment the message id. A topic is not claimed.
 
-A Stream is bytes and SNS carries a message as text (ADR-0038, amendment 2026-09-26): the transport takes and hands up bytes, and turns them into UTF-8 text only on the wire. A payload that is not UTF-8 of the characters XML permits is refused at publish with the reason, never replaced.
+## Acknowledgement
 
-Requests go on connections kept between them (`http::endpoint::Connections`, offering HTTP/1.1): the transport holds them and hands them to every client it makes, so a call costs one exchange and not a connect, a TLS handshake and a `Connection: close`, as it did until 2026-09-27.
+SNS waits on its connection for the answer to a notification until the runtime's whole receive cycle has ended (runtime-model section 5; `http::server::status`):
 
-A Receive Location keeps its listener, bound as its transport is opened (`Configured::listening`; on its first receive until 2026-11-16), and the connections senders keep open on it (`http::inbound::Inbound`): each receive takes the next request from whichever sends first, where until 2026-09-27 each receive bound a listener of its own, answered one request with `Connection: close`, and refused a request that came between two receives. A request that is not a delivery is answered at once, its caller turned away, and the receive goes on for the others (ADR-0018, amendment 2026-11-13).
+- **Accepted**: `202`.
+- **Refused**: `401`, `403` or `422`, a `4xx` SNS's delivery policy does not retry, so the notification is not delivered again.
+- **Failed**: `503`, which SNS retries by the subscription's delivery policy, so the notification is delivered again.
 
-## Acknowledged after the receive cycle
+No round trip is added: the answer is the one SNS always waited for, only later.
 
-SNS waits on its connection for the answer to a notification until the runtime's whole receive cycle has ended (runtime-model section 5): `202` on `Accepted`; `401`, `403` or `422` on `Refused` (`http::server::status`), a `4xx` SNS's delivery policy does not retry, so the notification is not delivered again; `503` on `Failed`, which SNS retries by the subscription's delivery policy, so the notification is delivered again. The `SubscriptionConfirmation` is the handshake, not a Stream: it is answered at once and confirmed by fetching its `SubscribeURL`. No round trip is added: the answer is the one SNS always waited for, only later.
+## Security
+
+- **The wire.** A publish to an `https://` endpoint goes over Xmip's TLS (Transport Layer Security), [xmip-core-library-tls](https://github.com/xmip-io/xmip-core-library-tls), by the http technology's `tls` feature; a stand-in's `http://` endpoint is in the clear. A receive listens in the clear (`SnsTransport::bind`, `transport::socket::bind_tcp`), whatever the feature.
+- **What it presents.** A Send Location signs each publish by Signature Version 4 in `Authorization` (`Configured::FRAMES`, `aws::signing::FRAMES`), under the `sns` scope (`client::SERVICE`) and the Location's `region`, through [xmip-core-authenticate-aws-sigv4](https://github.com/xmip-io/xmip-core-authenticate-aws-sigv4). Whose secret signs, and when, is [the AWS crate's](https://github.com/xmip-io/xmip-core-transport-aws#signing) to say. A Receive Location is delivered to and presents nothing; its confirmation is the one unsigned call.
+- **The far end** (`Session`, `SnsTransport::admitting`) answers a publish its admission refuses `403 SignatureDoesNotMatch`; a confirmation is never signed.
+- **Not spoken yet.** TLS on its delivery endpoint (open problem 278). Nor is the signature SNS puts on each delivery, by the certificate its `SigningCertURL` names, checked (`subscription.rs`): a Receive Location takes any request shaped as a delivery (open problem 307).
 
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `region`, `access_key_id`, `topic_arn`, `listen` and `timeout`, and `SCHEMES`, `aws-sns`; `access_key_id` is the AWS crate's, which this crate's declaration takes by that crate's own `declaration` feature. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — the http technology, and with it TLS — are behind the default feature, and `tls`, which is code, turns the default on with it. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check an SNS Location's settings, its `access_key_id` among them, though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings and the scheme, `aws-sns`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). `access_key_id` is declared by the AWS crate.
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `region` | both | required | the AWS region requests are signed for |
+| `access_key_id` | both | optional | the access key ID requests are signed as |
+| `topic_arn` | send | required | the ARN of the topic published to by default |
+| `listen` | receive | required | the host and port deliveries are listened for at |
+| `timeout` | both | optional | how long an endpoint that stops answering is waited on |
 
 ## Verification
 

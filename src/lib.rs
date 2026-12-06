@@ -125,7 +125,7 @@ pub struct SnsTransport {
 #[cfg(feature = "default")]
 impl SnsTransport {
     /// Speak to the SNS endpoint at `endpoint` — `https://sns.<region>.
-    /// amazonaws.com` in the cloud, `http://host:port` for a stand-in — in
+    /// amazonaws.com` at AWS, `http://host:port` for a stand-in — in
     /// `region`, about the topic at `topic_arn`.
     #[must_use]
     pub fn new(endpoint: impl Into<String>, region: &str, topic_arn: &str) -> Self {

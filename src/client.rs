@@ -3,7 +3,7 @@
 //! connection.
 //!
 //! The endpoint is the service, not the topic: `https://sns.eu-north-1.
-//! amazonaws.com` in the cloud, `http://127.0.0.1:9911` for a stand-in. A
+//! amazonaws.com` at AWS, `http://127.0.0.1:9911` for a stand-in. A
 //! topic is named in the `TopicArn` parameter, and a request is a signed
 //! `POST` to `/`. A confirmation is the one unsigned call: SNS hands the
 //! endpoint a `SubscribeURL` carrying a token, and fetching it is the proof.
