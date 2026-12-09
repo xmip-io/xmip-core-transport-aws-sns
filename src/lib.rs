@@ -96,7 +96,7 @@ use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
 use transport::socket;
 #[cfg(feature = "default")]
-use transport::{Arrived, Configured, Directions, Taken, Transport};
+use transport::{Arrived, Configured, Directions, Taken, Transport, configured::Keeping};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
@@ -371,12 +371,14 @@ impl Configured for SnsTransport {
         Ok(self)
     }
 
-    /// Each caller's turn on the subscription's listener taking at most
-    /// `turn`.
-    fn turning_within(mut self, turn: Duration) -> Self {
-        self.inbound = self.inbound.turning_within(turn);
-        self
-    }
+    /// The subscription's endpoint every receive takes from, bound where
+    /// a Receive Location listens ([`SnsTransport::bind`]), and each
+    /// caller's turn on it.
+    const KEPT: Option<Keeping<Self>> = Some(Keeping {
+        kept: |me| &me.inbound,
+        kept_mut: |me| &mut me.inbound,
+        bind: Self::bind,
+    });
 
     /// Each caller's turn on a Receive Location, and an HTTP/2 peer's frames
     /// in a span both ways, counted on `clock`.
@@ -384,12 +386,6 @@ impl Configured for SnsTransport {
         self.inbound = self.inbound.timed_by(clock);
         self.connections = self.connections.timed_by(clock);
         self
-    }
-
-    /// The subscription's endpoint every receive takes from, bound where
-    /// a Receive Location listens ([`SnsTransport::bind`]).
-    fn listening(&self) -> Result<Option<&str>> {
-        self.inbound.bound(|| self.bind()).map(Some)
     }
 }
 
