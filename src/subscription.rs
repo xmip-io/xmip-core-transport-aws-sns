@@ -137,7 +137,7 @@ pub fn push(endpoint_url: &str, delivery: &Delivery, timeout: Option<Duration>) 
     let stream = endpoint::connect(&endpoint, timeout)?;
     let response = net::http::exchange(stream, &request)?;
     let status = response.status;
-    if (200..300).contains(&status) {
+    if http::status::succeeded(status) {
         return Ok(());
     }
     let message = format!("the endpoint answered {status}");
