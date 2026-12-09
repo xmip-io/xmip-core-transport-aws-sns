@@ -401,17 +401,16 @@ mod tests {
 
     #[test]
     fn sns_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(SnsTransport::SETTINGS.problems(), Vec::<String>::new());
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        use xcore::settings::given;
+        SnsTransport::SETTINGS.assert_sound();
         let endpoint = "https://sns.eu-north-1.amazonaws.com";
         let sent = SnsTransport::open(
             endpoint,
             Applies::Send,
             &[
-                text("region", "eu-north-1"),
-                text("topic_arn", TOPIC),
-                text("timeout", "5s"),
+                given("region", "eu-north-1"),
+                given("topic_arn", TOPIC),
+                given("timeout", "5s"),
             ],
         )
         .expect("built");
@@ -423,12 +422,15 @@ mod tests {
         let received = SnsTransport::open(
             endpoint,
             Applies::Receive,
-            &[text("region", "eu-north-1"), text("listen", "0.0.0.0:8443")],
+            &[
+                given("region", "eu-north-1"),
+                given("listen", "0.0.0.0:8443"),
+            ],
         )
         .expect("built");
         assert_eq!(received.bind, "0.0.0.0:8443");
         let Err(refused) =
-            SnsTransport::open(endpoint, Applies::Receive, &[text("region", "eu-north-1")])
+            SnsTransport::open(endpoint, Applies::Receive, &[given("region", "eu-north-1")])
         else {
             panic!("a Receive Location says where it listens");
         };
@@ -437,10 +439,9 @@ mod tests {
 
     #[test]
     fn a_send_location_publishes_to_its_topic_and_a_target_naming_another_wins() {
-        use xcore::settings::Given;
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        use xcore::settings::given;
         let location = "aws-sns://sns.eu-north-1.amazonaws.com";
-        let given = [text("region", "eu-north-1"), text("topic_arn", TOPIC)];
+        let given = [given("region", "eu-north-1"), given("topic_arn", TOPIC)];
         let sent = SnsTransport::open(location, Applies::Send, &given).expect("built");
         assert_eq!(sent.resolve(SnsTransport::own_target(location)), TOPIC);
         let other = "arn:aws:sns:eu-north-1:123456789012:invoices";
@@ -683,15 +684,14 @@ mod tests {
     /// amendment 2026-11-25).
     #[test]
     fn a_location_signs_with_the_secret_it_names_as_its_access_key_id() {
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let endpoint = format!("http://{address}");
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let given = [
-            text("region", "eu-north-1"),
-            text("topic_arn", TOPIC),
-            text("access_key_id", "AKIDPROBE"),
+            given("region", "eu-north-1"),
+            given("topic_arn", TOPIC),
+            given("access_key_id", "AKIDPROBE"),
         ];
         let kept = Arc::new(Kept::default());
         let near = SnsTransport::open(&endpoint, Applies::Send, &given)
