@@ -133,14 +133,9 @@ mod tests {
         let (kept, secret) = (Arc::new(Kept::default()), Kept::drawn());
         kept.set("partner-x.sns", SecretKind::Password, &secret);
         let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", &secret);
-        let far_end = std::thread::spawn(move || {
-            let mut session = Session::new("eu-north-1", Some(gate))
-                .timing_out_after(Some(Duration::from_secs(2)));
-            let events: Vec<Event> = (0..4)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        });
+        let session =
+            Session::new("eu-north-1", Some(gate)).timing_out_after(Some(Duration::from_secs(2)));
+        let far_end = http::fixture::serving(session, listener, 4, Session::serve_one);
         let endpoint = format!("http://{address}");
         let presenting = kept.presenting_in("partner-x.sns", aws::signing::OWN);
         let client = Client::new(&endpoint, "eu-north-1", "AKID", Some(presenting))

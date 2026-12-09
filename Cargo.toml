@@ -44,7 +44,8 @@ serde_json = { version = "1", optional = true }
 # capability's stand-in, and never a production build (ADR-0044).
 transport = { workspace = true, features = ["test-support"] }
 # The stand-in's far end, which admits what it presents
-# (`http::fixture::admitting`).
+# (`http::fixture::admitting`), and the far end's thread a test serves its
+# requests on (`http::fixture::serving`).
 http = { workspace = true, features = ["test-support"] }
 # A request signed as the stand-in signs it (`aws::fixture::signed_by`).
 aws = { workspace = true, features = ["test-support"] }
