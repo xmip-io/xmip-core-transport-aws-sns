@@ -12,6 +12,7 @@
 //! calls where SNS would push on its own.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +43,7 @@ pub enum Event {
     Refused(String),
 }
 
+/// The far end: one region's topics, their messages held in memory.
 pub struct Session {
     region: String,
     /// What admits each signed request; none takes every one.
@@ -49,6 +51,18 @@ pub struct Session {
     topics: BTreeMap<String, Vec<(String, String)>>,
     next: usize,
     timeout: Option<Duration>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("region", &self.region)
+            .field("admitting", &self.admit.is_some())
+            .field("topics", &self.topics.len())
+            .field("next", &self.next)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Session {
@@ -122,11 +136,8 @@ impl Session {
         if request.query_value("Action") == Some("ConfirmSubscription") {
             return Self::confirm(request);
         }
-        let admitted = self
-            .admit
-            .as_ref()
-            .map(|admit| aws::signing::admitted(admit.as_ref(), SERVICE, &self.region, request));
-        if let Some(Err(failure)) = admitted {
+        let admit = self.admit.as_deref();
+        if let Some(failure) = aws::signing::not_admitted(admit, SERVICE, &self.region, request) {
             return refused(403, "SignatureDoesNotMatch", &failure.message);
         }
         let parameters = query::parameters(request);
@@ -155,8 +166,9 @@ impl Session {
         let subscription_arn = format!("{topic_arn}:xmip-subscription");
         let xml = format!(
             "<ConfirmSubscriptionResponse><ConfirmSubscriptionResult>\
-             <SubscriptionArn>{subscription_arn}</SubscriptionArn>\
-             </ConfirmSubscriptionResult></ConfirmSubscriptionResponse>"
+             <SubscriptionArn>{}</SubscriptionArn>\
+             </ConfirmSubscriptionResult></ConfirmSubscriptionResponse>",
+            codec::xml::escape(&subscription_arn)
         );
         (
             Event::Confirmed {

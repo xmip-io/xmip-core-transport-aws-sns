@@ -60,8 +60,7 @@ pub enum Delivery {
 pub fn parse(request: &Request) -> Result<Delivery> {
     let kind = request
         .header_value("x-amz-sns-message-type")
-        .ok_or_else(|| protocol_error("a request that is not an SNS delivery"))?
-        .to_string();
+        .ok_or_else(|| protocol_error("a request that is not an SNS delivery"))?;
     let body: Value = serde_json::from_slice(&request.body)
         .map_err(|e| protocol_error(format!("a delivery that is not JSON: {e}")))?;
     let field = |name: &str| {
@@ -70,7 +69,7 @@ pub fn parse(request: &Request) -> Result<Delivery> {
             .map(str::to_string)
             .ok_or_else(|| protocol_error(format!("a {kind} with no {name}")))
     };
-    match kind.as_str() {
+    match kind {
         "SubscriptionConfirmation" => Ok(Delivery::Confirmation {
             topic_arn: field("TopicArn")?,
             subscribe_url: field("SubscribeURL")?,
@@ -80,7 +79,7 @@ pub fn parse(request: &Request) -> Result<Delivery> {
             message_id: field("MessageId")?,
             message: field("Message")?.into_bytes(),
         }),
-        _ => Ok(Delivery::Other(kind.clone())),
+        _ => Ok(Delivery::Other(kind.to_string())),
     }
 }
 
@@ -175,7 +174,8 @@ pub fn answer(request: &Request) -> (Result<Delivery>, Response) {
 
 /// What one delivery on a connection SNS keeps is heard as: a
 /// notification waits for its receive cycle's verdict — `2xx` on
-/// acceptance, `5xx` on refusal, which SNS retries — and anything else is
+/// acceptance, a `4xx` SNS does not retry on refusal, `5xx` on failure,
+/// which SNS retries (`http::server::verdict`) — and anything else is
 /// answered at once as [`answer`] answers it: a subscription confirmation
 /// is the handshake, not a Stream.
 #[must_use]

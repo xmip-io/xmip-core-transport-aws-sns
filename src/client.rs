@@ -8,6 +8,7 @@
 //! `POST` to `/`. A confirmation is the one unsigned call: SNS hands the
 //! endpoint a `SubscribeURL` carrying a token, and fetching it is the proof.
 
+use std::fmt;
 use std::time::Duration;
 
 use transport::Presenting;
@@ -26,6 +27,7 @@ pub const VERSION: &str = "2010-03-31";
 /// half beside the region.
 pub const SERVICE: &str = "sns";
 
+/// One SNS endpoint as a Location speaks to it, each publish signed.
 pub struct Client {
     endpoint: Endpoint,
     signer: Signer,
@@ -33,6 +35,16 @@ pub struct Client {
     /// The connections kept to the service, shared with the transport
     /// that made this client.
     connections: Connections,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("endpoint", &self.endpoint)
+            .field("signer", &self.signer)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Client {

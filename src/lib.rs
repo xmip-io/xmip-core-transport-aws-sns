@@ -43,7 +43,7 @@
 //! its fragment. A send target is a topic ARN, or empty for this
 //! transport's own topic.
 //!
-//! The transport is its own far end (ADR-0051): [`Loopback`] stands the
+//! The transport is its own far end (ADR-0051): its `Loopback` stands the
 //! session up at the endpoint's authority as SNS, takes the one publish,
 //! and delivers it to the subscription this transport listens as.
 //!
@@ -98,6 +98,8 @@ pub const fn ceiling() -> usize {
     256 * 1024
 }
 
+/// A topic, as a Location publishes to it and a subscription's endpoint
+/// takes what it delivers.
 #[cfg(feature = "default")]
 #[derive(Clone)]
 pub struct SnsTransport {
@@ -120,6 +122,23 @@ pub struct SnsTransport {
     /// What the far end this transport stands admits each request
     /// through; none takes every request.
     admit: Option<Arc<dyn Admit>>,
+}
+
+#[cfg(feature = "default")]
+impl std::fmt::Debug for SnsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnsTransport")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("topic_arn", &self.topic_arn)
+            .field("access_key", &self.access_key)
+            .field("bind", &self.bind)
+            .field("timeout", &self.timeout)
+            .field("inbound", &self.inbound)
+            .field("presenting", &self.presenting)
+            .field("admitting", &self.admit.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -358,8 +377,8 @@ impl Configured for SnsTransport {
         self
     }
 
-    /// Each callers turn on a Receive Location, and an HTTP/2 peers frames
-    /// in a span both ways, counted on clock.
+    /// Each caller's turn on a Receive Location, and an HTTP/2 peer's frames
+    /// in a span both ways, counted on `clock`.
     fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
         self.inbound = self.inbound.timed_by(clock);
         self.connections = self.connections.timed_by(clock);
@@ -622,18 +641,13 @@ mod tests {
         assert!(refusal(b"text").is_none());
     }
 
-    /// The edge payloads, and one at the brim: SNS carries the text among
-    /// them and refuses the rest, which the test checks either way.
+    /// The capability's edge payloads (`transport::payload`), and one at the
+    /// brim: SNS carries the text among them and refuses the rest, which the
+    /// test checks either way.
     fn edge_payloads() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-            ("the brim", vec![b'x'; ceiling()]),
-        ]
+        let mut edges = transport::payload::edge_payloads();
+        edges.push(("the brim", vec![b'x'; ceiling()]));
+        edges
     }
 
     #[test]
