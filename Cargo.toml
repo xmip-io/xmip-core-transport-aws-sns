@@ -46,6 +46,8 @@ transport = { workspace = true, features = ["test-support"] }
 # The stand-in's far end, which admits what it presents
 # (`http::fixture::admitting`).
 http = { workspace = true, features = ["test-support"] }
+# A request signed as the stand-in signs it (`aws::fixture::signed_by`).
+aws = { workspace = true, features = ["test-support"] }
 
 [features]
 # The code and its declaration: the transport guide's "The declaration",

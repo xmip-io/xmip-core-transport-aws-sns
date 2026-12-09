@@ -38,16 +38,15 @@ impl SnsTransport {
         let mut near = Self::new(format!("http://{address}"), &self.region, &self.topic_arn)
             .with_access_key(&self.access_key);
         near.presenting.clone_from(&self.presenting);
-        match self.timeout {
-            Some(timeout) => near.timing_out_after(timeout),
-            None => near,
-        }
+        near.timeout = self.timeout;
+        near
     }
 }
 
 /// The notification SNS delivers for what was published: the Stream back
-/// as the bytes it is, under the topic and the id the session gave it.
-fn notification(published: &Taken) -> Result<Delivery> {
+/// as the bytes it is, handed over, under the topic and the id the session
+/// gave it.
+fn notification(published: Taken) -> Result<Delivery> {
     let (topic_arn, message_id) = published
         .origin_uri
         .rsplit_once('#')
@@ -55,7 +54,7 @@ fn notification(published: &Taken) -> Result<Delivery> {
     Ok(Delivery::Notification {
         topic_arn: topic_arn.to_string(),
         message_id: message_id.to_string(),
-        message: published.bytes.clone(),
+        message: published.bytes,
     })
 }
 
@@ -93,7 +92,7 @@ impl Loopback for SnsTransport {
                         return Err(protocol_error(format!("{other:?} where a publish was due")));
                     }
                 };
-                let notification = notification(&published)?;
+                let notification = notification(published)?;
                 let url = format!("http://{subscription_address}/sns");
                 let (delivered, taken) = both_ends(
                     move || transport.accept_one(&subscription),

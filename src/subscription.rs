@@ -64,8 +64,8 @@ pub fn parse(request: &Request) -> Result<Delivery> {
     let body: Value = serde_json::from_slice(&request.body)
         .map_err(|e| protocol_error(format!("a delivery that is not JSON: {e}")))?;
     let field = |name: &str| {
-        body[name]
-            .as_str()
+        body.get(name)
+            .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| protocol_error(format!("a {kind} with no {name}")))
     };
@@ -190,6 +190,7 @@ pub fn hear(request: &Request) -> Heard<Result<Delivery>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use transport::socket;
 
     const TOPIC: &str = "arn:aws:sns:eu-north-1:123456789012:orders";
@@ -295,7 +296,7 @@ mod tests {
         assert_eq!(answer.status, 400);
         let (first, second) = endpoint.join().expect("thread");
         assert_eq!(first.expect("a delivery"), notification("a"));
-        assert!(second.is_err(), "not a delivery");
-        assert!(push("sns.local/x", &notification("a"), timeout).is_err());
+        assert_matches!(second, Err(_), "not a delivery");
+        assert_matches!(push("sns.local/x", &notification("a"), timeout), Err(_));
     }
 }

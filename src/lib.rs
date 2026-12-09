@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads bytes a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; a test indexes what it checked, and its panic is its failure"
+    )
+)]
 
 //! Streams that travel as SNS messages. One message is one Stream, its id
 //! kept beside it.
@@ -195,11 +204,9 @@ impl SnsTransport {
     pub fn client(&self) -> Result<Client> {
         let presenting = self.presenting.clone();
         let client = Client::new(&self.endpoint, &self.region, &self.access_key, presenting)?;
-        let client = client.sharing(self.connections.clone());
-        Ok(match self.timeout {
-            Some(timeout) => client.timing_out_after(timeout),
-            None => client,
-        })
+        Ok(client
+            .sharing(self.connections.clone())
+            .timing_out_after(self.timeout))
     }
 
     /// A far end that admits each request through what this transport is
@@ -207,11 +214,7 @@ impl SnsTransport {
     /// to run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(&self.region, self.admit.clone());
-        match self.timeout {
-            Some(timeout) => session.timing_out_after(timeout),
-            None => session,
-        }
+        Session::new(&self.region, self.admit.clone()).timing_out_after(self.timeout)
     }
 
     /// Bind the endpoint and report the address actually assigned.
@@ -230,7 +233,7 @@ impl SnsTransport {
     /// Where the connection failed, the delivery was not one, or a
     /// confirmation could not be fetched.
     pub fn accept_one(&self, listener: &TcpListener) -> Result<Vec<Taken>> {
-        let clock = std::sync::Arc::clone(self.connections.clock());
+        let clock = Arc::clone(self.connections.clock());
         let carried = self.carried(subscription::accept_one(listener, self.timeout, clock)?)?;
         Ok(carried
             .map(|(origin, message)| Taken::new(origin, message))
@@ -353,9 +356,7 @@ impl Configured for SnsTransport {
         // The secret access key comes through the Location's secret.
         let topic_arn = settings.optional_text("topic_arn").unwrap_or_default();
         let mut transport = Self::new(address, settings.text("region"), topic_arn);
-        if let Some(access_key) = settings.optional_text(aws::access_key::ACCESS_KEY_ID.name) {
-            transport.access_key = access_key.to_string();
-        }
+        transport.access_key = aws::access_key::configured(settings);
         if let Some(listen) = settings.optional_text("listen") {
             transport = transport.listening_at(listen);
         }
@@ -379,7 +380,7 @@ impl Configured for SnsTransport {
 
     /// Each caller's turn on a Receive Location, and an HTTP/2 peer's frames
     /// in a span both ways, counted on `clock`.
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
+    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
         self.inbound = self.inbound.timed_by(clock);
         self.connections = self.connections.timed_by(clock);
         self
@@ -637,8 +638,8 @@ mod tests {
                 && failure.message.contains("UTF-8"),
             "{failure}"
         );
-        assert!(refusal(&[0xff]).is_some());
-        assert!(refusal(b"text").is_none());
+        assert_matches!(refusal(&[0xff]), Some(_));
+        assert_eq!(refusal(b"text"), None);
     }
 
     /// The capability's edge payloads (`transport::payload`), and one at the
@@ -722,7 +723,7 @@ mod tests {
         kept.set("partner-x.sns", xcore::SecretKind::Password, &drawn);
         let gate = http::fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
         let mut far =
-            Session::new("eu-north-1", Some(gate)).timing_out_after(Duration::from_secs(2));
+            Session::new("eu-north-1", Some(gate)).timing_out_after(Some(Duration::from_secs(2)));
         let far_end = std::thread::spawn(move || far.serve_one(&listener).expect("served"));
         near.send("", b"UNA").expect("signed with the secret");
         assert_matches!(
