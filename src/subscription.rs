@@ -117,10 +117,12 @@ pub fn deliver(path: &str, delivery: &Delivery) -> Result<Request> {
         ),
         Delivery::Other(kind) => (kind.as_str(), json!({ "Type": kind })),
     };
-    Ok(Request::new("POST", path)
-        .header("x-amz-sns-message-type", kind)
-        .header("Content-Type", "text/plain; charset=UTF-8")
-        .body(body.to_string().as_bytes()))
+    Ok(Request {
+        body: body.to_string().into_bytes(),
+        ..Request::new("POST", path)
+            .header("x-amz-sns-message-type", kind)
+            .header("Content-Type", "text/plain; charset=UTF-8")
+    })
 }
 
 /// Push `delivery` to the endpoint at `endpoint_url`, as SNS does, and

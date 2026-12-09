@@ -160,18 +160,18 @@ impl Session {
             );
         }
         let subscription_arn = format!("{topic_arn}:xmip-subscription");
-        let xml = format!(
+        let response = answer(format_args!(
             "<ConfirmSubscriptionResponse><ConfirmSubscriptionResult>\
              <SubscriptionArn>{}</SubscriptionArn>\
              </ConfirmSubscriptionResult></ConfirmSubscriptionResponse>",
             codec::xml::escape(&subscription_arn)
-        );
+        ));
         (
             Event::Confirmed {
                 topic_arn: topic_arn.to_string(),
                 subscription_arn,
             },
-            answer(&xml),
+            response,
         )
     }
 
@@ -190,18 +190,20 @@ impl Session {
         };
         let id = format!("{:08x}-xmip", self.next);
         self.next = following;
-        self.topics
-            .entry(topic.to_string())
-            .or_default()
-            .push((id.clone(), body.to_string()));
-        let xml = format!(
+        let response = answer(format_args!(
             "<PublishResponse><PublishResult><MessageId>{id}</MessageId>\
              </PublishResult></PublishResponse>"
-        );
-        (
-            Event::Published(Taken::new(origin(topic, &id), body.as_bytes())),
-            answer(&xml),
-        )
+        ));
+        let event = Event::Published(Taken::new(origin(topic, &id), body.as_bytes()));
+        let held = (id, body.to_string());
+        // The topic's name is copied once, on its first message.
+        match self.topics.get_mut(topic) {
+            Some(messages) => messages.push(held),
+            None => {
+                self.topics.insert(topic.to_string(), vec![held]);
+            }
+        }
+        (event, response)
     }
 }
 
@@ -211,10 +213,12 @@ pub fn origin(topic_arn: &str, id: &str) -> String {
     format!("{topic_arn}#{id}")
 }
 
-fn answer(xml: &str) -> Response {
-    Response::new(200)
-        .header("Content-Type", "text/xml")
-        .body(format!("<?xml version=\"1.0\"?>{xml}").as_bytes())
+/// `xml` behind its declaration, written once into the answer's body.
+fn answer(xml: impl fmt::Display) -> Response {
+    Response {
+        body: format!("<?xml version=\"1.0\"?>{xml}").into_bytes(),
+        ..Response::new(200).header("Content-Type", "text/xml")
+    }
 }
 
 fn refused(status: u16, code: &str, message: &str) -> (Event, Response) {
