@@ -14,8 +14,7 @@ use transport::Presenting;
 use transport::error::Result;
 
 use aws::query::{self, text};
-use aws::signing::Signer;
-use http::endpoint::{Connections, Offer};
+use http::endpoint::Connections;
 use net::Endpoint;
 use net::http::{Request, Response};
 
@@ -26,13 +25,11 @@ pub const VERSION: &str = "2010-03-31";
 /// half beside the region.
 pub const SERVICE: &str = "sns";
 
+/// One SNS endpoint as a Location speaks to it, each publish signed
+/// (`aws::client`).
+#[derive(Debug)]
 pub struct Client {
-    endpoint: Endpoint,
-    signer: Signer,
-    timeout: Option<Duration>,
-    /// The connections kept to the service, shared with the transport
-    /// that made this client.
-    connections: Connections,
+    aws: aws::client::Client,
 }
 
 impl Client {
@@ -49,29 +46,29 @@ impl Client {
         access_key: &str,
         presenting: Option<Presenting>,
     ) -> Result<Self> {
-        let endpoint = Endpoint::parse(endpoint)?;
-        let signer = http::signed::Signer::new(presenting, access_key, &endpoint, "aws-sns");
         Ok(Self {
-            endpoint,
-            signer: Signer::new(SERVICE, region, signer),
-            timeout: None,
-            connections: Connections::new(),
+            aws: aws::client::Client::new(
+                endpoint, SERVICE, region, access_key, presenting, "aws-sns",
+            )?,
         })
     }
 
-    /// Give up on an endpoint that stops answering after `timeout`.
+    /// Give up on an endpoint that stops answering after `timeout`; wait
+    /// as long as the connection does where it is `None`.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
+    pub fn timing_out_after(self, timeout: Option<Duration>) -> Self {
+        Self {
+            aws: self.aws.timing_out_after(timeout),
+        }
     }
 
     /// Keep connections among `connections`, which the transport holds
     /// across every client it makes.
     #[must_use]
-    pub fn sharing(mut self, connections: Connections) -> Self {
-        self.connections = connections;
-        self
+    pub fn sharing(self, connections: Connections) -> Self {
+        Self {
+            aws: self.aws.sharing(connections),
+        }
     }
 
     /// Publish `bytes` as one message to the topic at `topic_arn`, and
@@ -92,9 +89,7 @@ impl Client {
             ("TopicArn", topic_arn),
             ("Message", body),
         ];
-        let request = query::request("/", &parameters).header("Host", &self.endpoint.authority());
-        let signed = self.signer.sign(request)?;
-        let answer = self.call(&self.endpoint, &signed)?;
+        let answer = judge(self.aws.exchange(query::request("/", &parameters))?)?;
         Ok(codec::xml::text(answer.text()?, "MessageId")?.unwrap_or_default())
     }
 
@@ -108,16 +103,15 @@ impl Client {
     pub fn confirm(&self, subscribe_url: &str) -> Result<String> {
         let endpoint = Endpoint::parse(subscribe_url)?;
         let request = Request::new("GET", endpoint.path()).header("Host", &endpoint.authority());
-        let answer = self.call(&endpoint, &request)?;
+        let answer = judge(self.aws.fetch(&endpoint, &request)?)?;
         Ok(codec::xml::text(answer.text()?, "SubscriptionArn")?.unwrap_or_default())
     }
+}
 
-    fn call(&self, endpoint: &Endpoint, request: &Request) -> Result<Response> {
-        let answer = self
-            .connections
-            .exchange(endpoint, self.timeout, Offer::Http11, request)?;
-        query::judge("SNS", answer)
-    }
+/// A 2xx answer as it is; anything else as a failure naming SNS, the status
+/// and the code in the body (`aws::query::judge`).
+fn judge(answer: Response) -> Result<Response> {
+    query::judge("SNS", answer)
 }
 
 #[cfg(test)]
@@ -139,19 +133,14 @@ mod tests {
         let (kept, secret) = (Arc::new(Kept::default()), Kept::drawn());
         kept.set("partner-x.sns", SecretKind::Password, &secret);
         let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", &secret);
-        let far_end = std::thread::spawn(move || {
-            let mut session =
-                Session::new("eu-north-1", Some(gate)).timing_out_after(Duration::from_secs(2));
-            let events: Vec<Event> = (0..4)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        });
+        let session =
+            Session::new("eu-north-1", Some(gate)).timing_out_after(Some(Duration::from_secs(2)));
+        let far_end = http::fixture::serving(session, listener, 4, Session::serve_one);
         let endpoint = format!("http://{address}");
         let presenting = kept.presenting_in("partner-x.sns", aws::signing::OWN);
         let client = Client::new(&endpoint, "eu-north-1", "AKID", Some(presenting))
             .expect("endpoint")
-            .timing_out_after(Duration::from_secs(2));
+            .timing_out_after(Some(Duration::from_secs(2)));
         let id = client.publish(TOPIC, b"UNA:+.? '").expect("published");
         assert!(!id.is_empty(), "an id came back");
         client
@@ -198,7 +187,7 @@ mod tests {
             "{refused}"
         );
         assert!(refused.message.contains("UTF-8"), "{refused}");
-        assert!(Client::new("sns.local", "r", "a", None).is_err());
+        assert_matches!(Client::new("sns.local", "r", "a", None), Err(_));
         assert!(
             !client
                 .confirm("sns.local/?x")

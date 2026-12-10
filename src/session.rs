@@ -12,6 +12,7 @@
 //! calls where SNS would push on its own.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +43,7 @@ pub enum Event {
     Refused(String),
 }
 
+/// The far end: one region's topics, their messages held in memory.
 pub struct Session {
     region: String,
     /// What admits each signed request; none takes every one.
@@ -49,6 +51,18 @@ pub struct Session {
     topics: BTreeMap<String, Vec<(String, String)>>,
     next: usize,
     timeout: Option<Duration>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("region", &self.region)
+            .field("admitting", &self.admit.is_some())
+            .field("topics", &self.topics.len())
+            .field("next", &self.next)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Session {
@@ -65,10 +79,11 @@ impl Session {
         }
     }
 
-    /// Give up on a client that stops mid-request after `timeout`.
+    /// Give up on a client that stops mid-request after `timeout`; wait as
+    /// long as the connection does where it is `None`.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+    pub const fn timing_out_after(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -110,23 +125,15 @@ impl Session {
     /// # Errors
     /// Where the connection could not be accepted, broke, or sent nothing.
     pub fn serve_one(&mut self, listener: &TcpListener) -> Result<Event> {
-        // A far end holds no Clock: its one request counts on the
-        // operating system's.
-        let clock = std::sync::Arc::new(xcore::SystemClock);
-        server::serve_one(listener, self.timeout, clock, |request| {
-            self.answer(request)
-        })
+        server::serve_one_at_far_end(listener, self.timeout, |request| self.answer(request))
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
         if request.query_value("Action") == Some("ConfirmSubscription") {
             return Self::confirm(request);
         }
-        let admitted = self
-            .admit
-            .as_ref()
-            .map(|admit| aws::signing::admitted(admit.as_ref(), SERVICE, &self.region, request));
-        if let Some(Err(failure)) = admitted {
+        let admit = self.admit.as_deref();
+        if let Some(failure) = aws::signing::not_admitted(admit, SERVICE, &self.region, request) {
             return refused(403, "SignatureDoesNotMatch", &failure.message);
         }
         let parameters = query::parameters(request);
@@ -153,17 +160,18 @@ impl Session {
             );
         }
         let subscription_arn = format!("{topic_arn}:xmip-subscription");
-        let xml = format!(
+        let response = answer(format_args!(
             "<ConfirmSubscriptionResponse><ConfirmSubscriptionResult>\
-             <SubscriptionArn>{subscription_arn}</SubscriptionArn>\
-             </ConfirmSubscriptionResult></ConfirmSubscriptionResponse>"
-        );
+             <SubscriptionArn>{}</SubscriptionArn>\
+             </ConfirmSubscriptionResult></ConfirmSubscriptionResponse>",
+            codec::xml::escape(&subscription_arn)
+        ));
         (
             Event::Confirmed {
                 topic_arn: topic_arn.to_string(),
                 subscription_arn,
             },
-            answer(&xml),
+            response,
         )
     }
 
@@ -177,20 +185,25 @@ impl Session {
         if let Some(why) = query::refusal(body.as_bytes()) {
             return refused(400, "InvalidParameter", &why);
         }
+        let Some(following) = self.next.checked_add(1) else {
+            return refused(500, "InternalError", "every message id is spent");
+        };
         let id = format!("{:08x}-xmip", self.next);
-        self.next += 1;
-        self.topics
-            .entry(topic.to_string())
-            .or_default()
-            .push((id.clone(), body.to_string()));
-        let xml = format!(
+        self.next = following;
+        let response = answer(format_args!(
             "<PublishResponse><PublishResult><MessageId>{id}</MessageId>\
              </PublishResult></PublishResponse>"
-        );
-        (
-            Event::Published(Taken::new(origin(topic, &id), body.as_bytes())),
-            answer(&xml),
-        )
+        ));
+        let event = Event::Published(Taken::new(origin(topic, &id), body.as_bytes()));
+        let held = (id, body.to_string());
+        // The topic's name is copied once, on its first message.
+        match self.topics.get_mut(topic) {
+            Some(messages) => messages.push(held),
+            None => {
+                self.topics.insert(topic.to_string(), vec![held]);
+            }
+        }
+        (event, response)
     }
 }
 
@@ -200,10 +213,12 @@ pub fn origin(topic_arn: &str, id: &str) -> String {
     format!("{topic_arn}#{id}")
 }
 
-fn answer(xml: &str) -> Response {
-    Response::new(200)
-        .header("Content-Type", "text/xml")
-        .body(format!("<?xml version=\"1.0\"?>{xml}").as_bytes())
+/// `xml` behind its declaration, written once into the answer's body.
+fn answer(xml: impl fmt::Display) -> Response {
+    Response {
+        body: format!("<?xml version=\"1.0\"?>{xml}").into_bytes(),
+        ..Response::new(200).header("Content-Type", "text/xml")
+    }
 }
 
 fn refused(status: u16, code: &str, message: &str) -> (Event, Response) {
@@ -216,22 +231,14 @@ fn refused(status: u16, code: &str, message: &str) -> (Event, Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws::fixture::signed_by;
 
     const TOPIC: &str = "arn:aws:sns:eu-north-1:123456789012:orders";
-
-    /// `request` signed as the stand-in mechanism signs by `secret`
-    /// (`transport::stand_in`; ADR-0068).
-    fn signed_by(request: Request, secret: &str) -> Request {
-        let said = format!("{} {secret}", aws::signing::SCHEME);
-        request
-            .header("Host", "sns.local")
-            .header("Authorization", &said)
-    }
 
     fn signed(parameters: &[(&str, &str)]) -> Request {
         let mut all = vec![("Version", VERSION), ("TopicArn", TOPIC)];
         all.extend_from_slice(parameters);
-        signed_by(query::request("/", &all), "secret")
+        signed_by(query::request("/", &all), SERVICE, "secret")
     }
 
     #[test]
@@ -274,7 +281,7 @@ mod tests {
         assert_eq!(event, Event::Refused("InvalidParameter".to_string()));
         let (_, response) = session.answer(&signed(&[("Action", "Subscribe")]));
         assert_eq!(response.status, 400);
-        let other = signed_by(query::request("/", &[]), "wrong");
+        let other = signed_by(query::request("/", &[]), SERVICE, "wrong");
         let (event, response) = session.answer(&other);
         assert_eq!(event, Event::Refused("SignatureDoesNotMatch".to_string()));
         assert_eq!(response.status, 403);

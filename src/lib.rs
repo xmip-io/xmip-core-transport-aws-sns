@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads bytes a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; a test indexes what it checked, and its panic is its failure"
+    )
+)]
 
 //! Streams that travel as SNS messages. One message is one Stream, its id
 //! kept beside it.
@@ -43,7 +52,7 @@
 //! its fragment. A send target is a topic ARN, or empty for this
 //! transport's own topic.
 //!
-//! The transport is its own far end (ADR-0051): [`Loopback`] stands the
+//! The transport is its own far end (ADR-0051): its `Loopback` stands the
 //! session up at the endpoint's authority as SNS, takes the one publish,
 //! and delivers it to the subscription this transport listens as.
 //!
@@ -87,7 +96,7 @@ use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
 use transport::socket;
 #[cfg(feature = "default")]
-use transport::{Arrived, Configured, Directions, Taken, Transport};
+use transport::{Arrived, Configured, Directions, Taken, Transport, configured::Keeping};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
@@ -98,6 +107,8 @@ pub const fn ceiling() -> usize {
     256 * 1024
 }
 
+/// A topic, as a Location publishes to it and a subscription's endpoint
+/// takes what it delivers.
 #[cfg(feature = "default")]
 #[derive(Clone)]
 pub struct SnsTransport {
@@ -120,6 +131,23 @@ pub struct SnsTransport {
     /// What the far end this transport stands admits each request
     /// through; none takes every request.
     admit: Option<Arc<dyn Admit>>,
+}
+
+#[cfg(feature = "default")]
+impl std::fmt::Debug for SnsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnsTransport")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("topic_arn", &self.topic_arn)
+            .field("access_key", &self.access_key)
+            .field("bind", &self.bind)
+            .field("timeout", &self.timeout)
+            .field("inbound", &self.inbound)
+            .field("presenting", &self.presenting)
+            .field("admitting", &self.admit.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -176,11 +204,9 @@ impl SnsTransport {
     pub fn client(&self) -> Result<Client> {
         let presenting = self.presenting.clone();
         let client = Client::new(&self.endpoint, &self.region, &self.access_key, presenting)?;
-        let client = client.sharing(self.connections.clone());
-        Ok(match self.timeout {
-            Some(timeout) => client.timing_out_after(timeout),
-            None => client,
-        })
+        Ok(client
+            .sharing(self.connections.clone())
+            .timing_out_after(self.timeout))
     }
 
     /// A far end that admits each request through what this transport is
@@ -188,11 +214,7 @@ impl SnsTransport {
     /// to run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(&self.region, self.admit.clone());
-        match self.timeout {
-            Some(timeout) => session.timing_out_after(timeout),
-            None => session,
-        }
+        Session::new(&self.region, self.admit.clone()).timing_out_after(self.timeout)
     }
 
     /// Bind the endpoint and report the address actually assigned.
@@ -211,7 +233,7 @@ impl SnsTransport {
     /// Where the connection failed, the delivery was not one, or a
     /// confirmation could not be fetched.
     pub fn accept_one(&self, listener: &TcpListener) -> Result<Vec<Taken>> {
-        let clock = std::sync::Arc::clone(self.connections.clock());
+        let clock = Arc::clone(self.connections.clock());
         let carried = self.carried(subscription::accept_one(listener, self.timeout, clock)?)?;
         Ok(carried
             .map(|(origin, message)| Taken::new(origin, message))
@@ -334,9 +356,7 @@ impl Configured for SnsTransport {
         // The secret access key comes through the Location's secret.
         let topic_arn = settings.optional_text("topic_arn").unwrap_or_default();
         let mut transport = Self::new(address, settings.text("region"), topic_arn);
-        if let Some(access_key) = settings.optional_text(aws::access_key::ACCESS_KEY_ID.name) {
-            transport.access_key = access_key.to_string();
-        }
+        transport.access_key = aws::access_key::configured(settings);
         if let Some(listen) = settings.optional_text("listen") {
             transport = transport.listening_at(listen);
         }
@@ -351,25 +371,21 @@ impl Configured for SnsTransport {
         Ok(self)
     }
 
-    /// Each caller's turn on the subscription's listener taking at most
-    /// `turn`.
-    fn turning_within(mut self, turn: Duration) -> Self {
-        self.inbound = self.inbound.turning_within(turn);
-        self
-    }
+    /// The subscription's endpoint every receive takes from, bound where
+    /// a Receive Location listens ([`SnsTransport::bind`]), and each
+    /// caller's turn on it.
+    const KEPT: Option<Keeping<Self>> = Some(Keeping {
+        kept: |me| &me.inbound,
+        kept_mut: |me| &mut me.inbound,
+        bind: Self::bind,
+    });
 
-    /// Each callers turn on a Receive Location, and an HTTP/2 peers frames
-    /// in a span both ways, counted on clock.
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
+    /// Each caller's turn on a Receive Location, and an HTTP/2 peer's frames
+    /// in a span both ways, counted on `clock`.
+    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
         self.inbound = self.inbound.timed_by(clock);
         self.connections = self.connections.timed_by(clock);
         self
-    }
-
-    /// The subscription's endpoint every receive takes from, bound where
-    /// a Receive Location listens ([`SnsTransport::bind`]).
-    fn listening(&self) -> Result<Option<&str>> {
-        self.inbound.bound(|| self.bind()).map(Some)
     }
 }
 
@@ -619,22 +635,17 @@ mod tests {
                 && failure.message.contains("UTF-8"),
             "{failure}"
         );
-        assert!(refusal(&[0xff]).is_some());
-        assert!(refusal(b"text").is_none());
+        assert_matches!(refusal(&[0xff]), Some(_));
+        assert_eq!(refusal(b"text"), None);
     }
 
-    /// The edge payloads, and one at the brim: SNS carries the text among
-    /// them and refuses the rest, which the test checks either way.
+    /// The capability's edge payloads (`transport::payload`), and one at the
+    /// brim: SNS carries the text among them and refuses the rest, which the
+    /// test checks either way.
     fn edge_payloads() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-            ("the brim", vec![b'x'; ceiling()]),
-        ]
+        let mut edges = transport::payload::edge_payloads();
+        edges.push(("the brim", vec![b'x'; ceiling()]));
+        edges
     }
 
     #[test]
@@ -708,7 +719,7 @@ mod tests {
         kept.set("partner-x.sns", xcore::SecretKind::Password, &drawn);
         let gate = http::fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
         let mut far =
-            Session::new("eu-north-1", Some(gate)).timing_out_after(Duration::from_secs(2));
+            Session::new("eu-north-1", Some(gate)).timing_out_after(Some(Duration::from_secs(2)));
         let far_end = std::thread::spawn(move || far.serve_one(&listener).expect("served"));
         near.send("", b"UNA").expect("signed with the secret");
         assert_matches!(

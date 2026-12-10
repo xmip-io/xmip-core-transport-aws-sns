@@ -60,17 +60,16 @@ pub enum Delivery {
 pub fn parse(request: &Request) -> Result<Delivery> {
     let kind = request
         .header_value("x-amz-sns-message-type")
-        .ok_or_else(|| protocol_error("a request that is not an SNS delivery"))?
-        .to_string();
+        .ok_or_else(|| protocol_error("a request that is not an SNS delivery"))?;
     let body: Value = serde_json::from_slice(&request.body)
         .map_err(|e| protocol_error(format!("a delivery that is not JSON: {e}")))?;
     let field = |name: &str| {
-        body[name]
-            .as_str()
+        body.get(name)
+            .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| protocol_error(format!("a {kind} with no {name}")))
     };
-    match kind.as_str() {
+    match kind {
         "SubscriptionConfirmation" => Ok(Delivery::Confirmation {
             topic_arn: field("TopicArn")?,
             subscribe_url: field("SubscribeURL")?,
@@ -80,7 +79,7 @@ pub fn parse(request: &Request) -> Result<Delivery> {
             message_id: field("MessageId")?,
             message: field("Message")?.into_bytes(),
         }),
-        _ => Ok(Delivery::Other(kind.clone())),
+        _ => Ok(Delivery::Other(kind.to_string())),
     }
 }
 
@@ -118,10 +117,12 @@ pub fn deliver(path: &str, delivery: &Delivery) -> Result<Request> {
         ),
         Delivery::Other(kind) => (kind.as_str(), json!({ "Type": kind })),
     };
-    Ok(Request::new("POST", path)
-        .header("x-amz-sns-message-type", kind)
-        .header("Content-Type", "text/plain; charset=UTF-8")
-        .body(body.to_string().as_bytes()))
+    Ok(Request {
+        body: body.to_string().into_bytes(),
+        ..Request::new("POST", path)
+            .header("x-amz-sns-message-type", kind)
+            .header("Content-Type", "text/plain; charset=UTF-8")
+    })
 }
 
 /// Push `delivery` to the endpoint at `endpoint_url`, as SNS does, and
@@ -138,7 +139,7 @@ pub fn push(endpoint_url: &str, delivery: &Delivery, timeout: Option<Duration>) 
     let stream = endpoint::connect(&endpoint, timeout)?;
     let response = net::http::exchange(stream, &request)?;
     let status = response.status;
-    if (200..300).contains(&status) {
+    if http::status::succeeded(status) {
         return Ok(());
     }
     let message = format!("the endpoint answered {status}");
@@ -175,7 +176,8 @@ pub fn answer(request: &Request) -> (Result<Delivery>, Response) {
 
 /// What one delivery on a connection SNS keeps is heard as: a
 /// notification waits for its receive cycle's verdict — `2xx` on
-/// acceptance, `5xx` on refusal, which SNS retries — and anything else is
+/// acceptance, a `4xx` SNS does not retry on refusal, `5xx` on failure,
+/// which SNS retries (`http::server::verdict`) — and anything else is
 /// answered at once as [`answer`] answers it: a subscription confirmation
 /// is the handshake, not a Stream.
 #[must_use]
@@ -190,6 +192,7 @@ pub fn hear(request: &Request) -> Heard<Result<Delivery>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use transport::socket;
 
     const TOPIC: &str = "arn:aws:sns:eu-north-1:123456789012:orders";
@@ -295,7 +298,7 @@ mod tests {
         assert_eq!(answer.status, 400);
         let (first, second) = endpoint.join().expect("thread");
         assert_eq!(first.expect("a delivery"), notification("a"));
-        assert!(second.is_err(), "not a delivery");
-        assert!(push("sns.local/x", &notification("a"), timeout).is_err());
+        assert_matches!(second, Err(_), "not a delivery");
+        assert_matches!(push("sns.local/x", &notification("a"), timeout), Err(_));
     }
 }
