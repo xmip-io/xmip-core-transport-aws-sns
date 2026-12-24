@@ -24,8 +24,15 @@ pub const SETTINGS: &Settings = &Settings {
             name: "topic_arn",
             kind: Kind::Text,
             presence: Presence::Required,
-            meaning: "The ARN of the topic published to when a send target names none.",
-            applies: Applies::Send,
+            meaning: "The only topic admitted on receive and the default topic on send.",
+            applies: Applies::Both,
+        },
+        Setting {
+            name: "signing_public_key",
+            kind: Kind::Text,
+            presence: Presence::Required,
+            meaning: "Trusted SNS signing RSA public key, base64 PKCS#1 DER.",
+            applies: Applies::Receive,
         },
         Setting {
             name: "listen",

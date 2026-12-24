@@ -15,15 +15,16 @@
 //! SNS is the fan-out of every organization that lives in AWS: a topic, and
 //! subscriptions that deliver what is published to it. A Send Location
 //! publishes a Stream as one message to a topic; a Receive Location is the
-//! HTTP endpoint a subscription delivers to — it confirms the subscription
-//! SNS offers it by fetching the URL SNS sends, then takes each
+//! HTTP endpoint a subscription delivers to. It verifies the signature and
+//! topic, confirms tokens at its own configured endpoint and takes each
 //! notification as a Stream. Publishing is Signature Version 4 over the
 //! Query API on plain HTTP/1.1 — `https://` with the `tls` feature, which
 //! is the http technology's TLS (ADR-0033); delivery is SNS calling in.
 //!
 //! ```text
 //! client.rs        Xmip's side: publish, confirm
-//! subscription.rs  the endpoint SNS delivers to, and what it delivers
+//! subscription.rs  the delivery wire format
+//! verification.rs  the configured SNS trust anchor and signed fields
 //! session.rs       the far end a test or the System Tests run on loopback
 //! loopback.rs      the transport as its own far end, through that session
 //! ```
@@ -34,8 +35,8 @@
 //! capability (ADR-0044). Each publish is signed by the presenter of the
 //! identity the Location is handed — xmip-core-authenticate-aws-sigv4's,
 //! handed in by the build — and a far end admits through the admission it
-//! is handed (`http::signed`; ADR-0068, amendment 2026-12-04): nothing here
-//! computes a signature. Until 2026-09-14 the Query API and the signer came
+//! is handed (`http::signed`; ADR-0068, amendment 2026-12-04): the API signer
+//! belongs to that mechanism. Until 2026-09-14 the Query API and the signer came
 //! from the aws-sqs technology, a sideways import the record forbids; what
 //! AWS speaks is shared through the AWS crate (the owner's ruling of
 //! 2026-09-22). Until 2026-12-04 the signer was `aws::sigv4`, both sides.
@@ -69,6 +70,8 @@ mod loopback;
 pub mod session;
 #[cfg(feature = "default")]
 pub mod subscription;
+#[cfg(feature = "default")]
+mod verification;
 
 #[cfg(feature = "default")]
 use std::net::TcpListener;
@@ -115,6 +118,7 @@ pub struct SnsTransport {
     endpoint: String,
     region: String,
     topic_arn: String,
+    signing_key: Vec<u8>,
     access_key: String,
     bind: String,
     timeout: Option<Duration>,
@@ -161,6 +165,7 @@ impl SnsTransport {
             endpoint: endpoint.into(),
             region: region.to_string(),
             topic_arn: topic_arn.to_string(),
+            signing_key: Vec::new(),
             access_key: String::new(),
             bind: "127.0.0.1:0".to_string(),
             timeout: None,
@@ -217,6 +222,16 @@ impl SnsTransport {
         Session::new(&self.region, self.admit.clone()).timing_out_after(self.timeout)
     }
 
+    /// Trust a vetted SNS signing public key (base64 PKCS#1 DER).
+    /// No delivery can supply or replace this key.
+    ///
+    /// # Errors
+    /// The configured public key cannot verify SNS signatures.
+    pub fn with_signing_key(mut self, key: &str) -> Result<Self> {
+        self.signing_key = verification::key(key)?;
+        Ok(self)
+    }
+
     /// Bind the endpoint and report the address actually assigned.
     ///
     /// # Errors
@@ -227,22 +242,31 @@ impl SnsTransport {
 
     /// Take one delivery off an already-bound listener and answer it at
     /// once, as a far end does: a notification as the Stream it carries;
-    /// a confirmation, confirmed by fetching its URL, as nothing yet.
+    /// a confirmation, confirmed at the configured endpoint, as nothing yet.
     ///
     /// # Errors
     /// Where the connection failed, the delivery was not one, or a
     /// confirmation could not be fetched.
     pub fn accept_one(&self, listener: &TcpListener) -> Result<Vec<Taken>> {
         let clock = Arc::clone(self.connections.clock());
-        let carried = self.carried(subscription::accept_one(listener, self.timeout, clock)?)?;
+        let delivery = server::serve_one(listener, self.timeout, clock, |request| {
+            let result = self.verified(request);
+            let status = if result.is_ok() { 200 } else { 403 };
+            (result, net::http::Response::new(status))
+        })??;
+        let carried = self.carried(delivery)?;
         Ok(carried
             .map(|(origin, message)| Taken::new(origin, message))
             .into_iter()
             .collect())
     }
 
+    fn verified(&self, request: &net::http::Request) -> Result<Delivery> {
+        verification::delivery(request, &self.signing_key, &self.topic_arn, &self.endpoint)
+    }
+
     /// What a delivery carries: a notification's origin and message; a
-    /// confirmation, confirmed by fetching its URL, as nothing yet.
+    /// confirmation, confirmed at the configured endpoint, as nothing yet.
     fn carried(&self, delivery: Delivery) -> Result<Option<(String, Vec<u8>)>> {
         match delivery {
             Delivery::Notification {
@@ -301,11 +325,24 @@ impl Transport for SnsTransport {
     /// subscription's delivery policy. The confirmation is answered at once.
     fn receive_up_to(&self, _most: usize) -> Result<Vec<Arrived>> {
         let (delivery, reply) = self.inbound.next(self.timeout, |request, peer| {
+            use http::inbound::Heard;
+            use net::http::Response;
             let sender = server::Sender::of(&request, peer);
-            subscription::hear(&request).map(|delivery| (delivery, sender))
+            match self.verified(&request) {
+                Ok(notification @ Delivery::Notification { .. }) => {
+                    Heard::Waiting(Some((notification, sender)))
+                }
+                Ok(delivery) => match self.carried(delivery) {
+                    Ok(_) => Heard::Answered(None, Response::new(200)),
+                    Err(why) => Heard::Refused(why, Response::new(503)),
+                },
+                Err(why) => Heard::Refused(why, Response::new(403)),
+            }
         })?;
-        let (delivery, sender) = delivery;
-        let Some((origin, message)) = self.carried(delivery?)? else {
+        let Some((delivery, sender)) = delivery else {
+            return Ok(Vec::new());
+        };
+        let Some((origin, message)) = self.carried(delivery)? else {
             return Ok(Vec::new());
         };
         let reply = reply.ok_or_else(|| protocol_error("a notification answered unheard"))?;
@@ -358,7 +395,9 @@ impl Configured for SnsTransport {
         let mut transport = Self::new(address, settings.text("region"), topic_arn);
         transport.access_key = aws::access_key::configured(settings);
         if let Some(listen) = settings.optional_text("listen") {
-            transport = transport.listening_at(listen);
+            transport = transport
+                .listening_at(listen)
+                .with_signing_key(settings.text("signing_public_key"))?;
         }
         Ok(transport)
     }
@@ -408,6 +447,8 @@ mod tests {
         kept.set("partner-x.sns", xcore::SecretKind::Password, secret);
         let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", secret);
         SnsTransport::new(endpoint, "eu-north-1", TOPIC)
+            .with_signing_key(&verification::fixture_key().expect("public key"))
+            .expect("trusted")
             .with_access_key("AKID")
             .admitting(gate)
             .timing_out_after(Duration::from_secs(2))
@@ -441,13 +482,27 @@ mod tests {
             &[
                 given("region", "eu-north-1"),
                 given("listen", "0.0.0.0:8443"),
+                given("topic_arn", TOPIC),
+                given(
+                    "signing_public_key",
+                    verification::fixture_key().expect("key"),
+                ),
             ],
         )
         .expect("built");
         assert_eq!(received.bind, "0.0.0.0:8443");
-        let Err(refused) =
-            SnsTransport::open(endpoint, Applies::Receive, &[given("region", "eu-north-1")])
-        else {
+        let Err(refused) = SnsTransport::open(
+            endpoint,
+            Applies::Receive,
+            &[
+                given("region", "eu-north-1"),
+                given("topic_arn", TOPIC),
+                given(
+                    "signing_public_key",
+                    verification::fixture_key().expect("key"),
+                ),
+            ],
+        ) else {
             panic!("a Receive Location says where it listens");
         };
         assert!(refused.message.contains("\"listen\""), "{refused}");
@@ -470,6 +525,14 @@ mod tests {
         let address = endpoint.inbound.bound(|| endpoint.bind()).expect("bound");
         let url = format!("http://{address}/sns");
         let sns = std::thread::spawn(move || {
+            let wrong = Delivery::Notification {
+                topic_arn: "other".into(),
+                message_id: "ignored".into(),
+                message: b"ignored".to_vec(),
+            };
+            let refused = subscription::push(&url, &wrong, Some(Duration::from_secs(2)))
+                .expect_err("wrong topic");
+            assert!(refused.message.contains("403"));
             for round in 0..5u8 {
                 let delivery = Delivery::Notification {
                     topic_arn: TOPIC.to_string(),
@@ -485,6 +548,7 @@ mod tests {
             assert_eq!(taken.bytes, format!("round {round}").as_bytes());
         }
         sns.join().expect("sns");
+        assert_eq!(endpoint.turned_away().callers.len(), 1);
     }
 
     #[test]

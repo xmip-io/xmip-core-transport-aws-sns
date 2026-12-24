@@ -81,7 +81,9 @@ impl Loopback for SnsTransport {
     /// and the subscription both, so what comes back went through the topic
     /// and arrived the way a Receive Location takes it.
     fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        let transport = self.clone();
+        let transport = self
+            .clone()
+            .with_signing_key(&crate::verification::fixture_key()?)?;
         let mut session = self.session();
         let (subscription, subscription_address) = self.bind()?;
         Ok(Box::new(Listening::new(

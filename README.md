@@ -1,6 +1,6 @@
 # xmip-core-transport-aws-sns
 
-Amazon SNS (Simple Notification Service) transport: a topic, and subscriptions that deliver what is published to it. One message is one Stream, its id kept beside it. A Send Location publishes a Stream as one message to a topic, over the Query API signed by Signature Version 4; a Receive Location is the HTTP endpoint a subscription delivers to: it confirms the subscription SNS offers it by fetching the URL SNS sends, then takes each notification as a Stream. A topic's ARN (Amazon Resource Name) is a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+Amazon SNS (Simple Notification Service) transport: a topic, and subscriptions that deliver what is published to it. One message is one Stream, its id kept beside it. A Send Location publishes a Stream as one message to a topic, over the Query API signed by Signature Version 4; a Receive Location is the HTTP endpoint a subscription delivers to: it verifies the topic and signature before confirming a subscription or taking a notification as a Stream. A topic's ARN (Amazon Resource Name) is a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 The Query API and what Signature Version 4 asks of a request come from [xmip-core-transport-aws](https://github.com/xmip-io/xmip-core-transport-aws), the home of what AWS (Amazon Web Services) speaks over HTTP (ADR-0044, amendment 2026-09-24); the endpoint and HTTP itself from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
 
@@ -10,7 +10,17 @@ A Send Location publishes to the topic its `topic_arn` setting names, its addres
 
 A Stream is bytes and SNS carries a message as text, one to 256 KiB of the characters XML permits, UTF-8 (ADR-0038, amendment 2026-09-26): the transport takes and hands up bytes, and turns them into text only on the wire. A payload that is not that text, or is over the ceiling (`ceiling`), is refused at publish with the reason, never replaced (`aws::query::refusal`).
 
-A Receive Location keeps its listener at its `listen` address, bound as its transport is opened (`Configured::listening`), and the connections SNS keeps open on it (`http::inbound::Inbound`): each receive takes the next request from whichever connection posts first. A `SubscriptionConfirmation` is the handshake, not a Stream: it is answered at once and confirmed by fetching its `SubscribeURL`. Any other request that is no delivery is answered at once and its caller turned away; the receive goes on for the other connections (ADR-0018, amendment 2026-11-13). The origin URI is the topic ARN, its fragment the message id. A topic is not claimed.
+A Receive Location keeps its listener at its `listen` address, bound as its transport is opened (`Configured::listening`), and the connections SNS keeps open on it (`http::inbound::Inbound`): each receive takes the next request from whichever connection posts first. A `SubscriptionConfirmation` is the handshake, not a Stream: Xmip verifies the signed token and sends it only to the configured endpoint. Neither `SigningCertURL` nor `SubscribeURL` selects a network destination. Any other request that is no delivery is answered at once and its caller turned away; the receive goes on for the other connections (ADR-0018, amendment 2026-11-13). The origin URI is the topic ARN, its fragment the message id. A topic is not claimed.
+
+### Receiving signed deliveries
+
+Provision the signing public key independently of incoming deliveries. Verify
+the certificate and its origin before extracting the public key. Update the
+key when the service rotates its certificate. Until then a new signing key
+will fail verification. Signature versions 1 and 2 use the SNS field order.
+A wrong topic, unsigned delivery or invalid signature receives HTTP 403.
+The listener continues serving other callers. Automatic certificate rotation
+remains open under problem 307.
 
 ## Acknowledgement
 
@@ -27,7 +37,7 @@ No round trip is added: the answer is the one SNS always waited for, only later.
 - **The wire.** A publish to an `https://` endpoint goes over Xmip's TLS (Transport Layer Security), [xmip-core-library-tls](https://github.com/xmip-io/xmip-core-library-tls), by the http technology's `tls` feature; a stand-in's `http://` endpoint is in the clear. A receive listens in the clear (`SnsTransport::bind`, `transport::socket::bind_tcp`), whatever the feature.
 - **What it presents.** A Send Location signs each publish by Signature Version 4 in `Authorization` (`Configured::FRAMES`, `aws::signing::FRAMES`), under the `sns` scope (`client::SERVICE`) and the Location's `region`, through [xmip-core-authenticate-aws-sigv4](https://github.com/xmip-io/xmip-core-authenticate-aws-sigv4). Whose secret signs, and when, is [the AWS crate's](https://github.com/xmip-io/xmip-core-transport-aws#signing) to say. A Receive Location is delivered to and presents nothing; its confirmation is the one unsigned call.
 - **The far end** (`Session`, `SnsTransport::admitting`) answers a publish its admission refuses `403 SignatureDoesNotMatch`; a confirmation is never signed.
-- **Not spoken yet.** TLS on its delivery endpoint (open problem 278). Nor is the signature SNS puts on each delivery, by the certificate its `SigningCertURL` names, checked (`subscription.rs`): a Receive Location takes any request shaped as a delivery (open problem 307).
+- **Not spoken yet.** TLS on its delivery endpoint (open problem 278).
 
 ## The declaration
 
@@ -37,7 +47,8 @@ No round trip is added: the answer is the one SNS always waited for, only later.
 | --- | --- | --- | --- |
 | `region` | both | required | the AWS region requests are signed for |
 | `access_key_id` | both | optional | the access key ID requests are signed as |
-| `topic_arn` | send | required | the ARN of the topic published to by default |
+| `topic_arn` | both | required | the only topic admitted on receive and the default topic on send |
+| `signing_public_key` | receive | required | trusted RSA public key in base64 PKCS#1 DER, provisioned from the vetted SNS signing certificate |
 | `listen` | receive | required | the host and port deliveries are listened for at |
 | `timeout` | both | optional | how long an endpoint that stops answering is waited on |
 

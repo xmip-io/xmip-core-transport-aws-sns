@@ -12,11 +12,8 @@
 //! carries it as the bytes of that text, UTF-8, which is what a Stream is
 //! (ADR-0038). Writing one turns the bytes back into text, or refuses.
 //!
-//! SNS also signs each delivery with a certificate it names in
-//! `SigningCertURL`; checking that is a fetch of the certificate and an RSA
-//! verification, which the estate does not carry yet. The endpoint trusts
-//! the network it listens on, which is what the `tls` feature and a private
-//! address are for.
+//! These wire helpers do not establish trust. The Receive Location verifies
+//! the signed body against its configured topic and public key before use.
 
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -136,6 +133,7 @@ pub fn deliver(path: &str, delivery: &Delivery) -> Result<Request> {
 pub fn push(endpoint_url: &str, delivery: &Delivery, timeout: Option<Duration>) -> Result<()> {
     let endpoint = Endpoint::parse(endpoint_url)?;
     let request = deliver(endpoint.path(), delivery)?.header("Host", &endpoint.authority());
+    let request = crate::verification::signed(request)?;
     let stream = endpoint::connect(&endpoint, timeout)?;
     let response = net::http::exchange(stream, &request)?;
     let status = response.status;

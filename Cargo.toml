@@ -39,6 +39,8 @@ codec = { workspace = true, optional = true }
 # The API answers in JSON, and serde reads it.
 serde_json = { version = "1", optional = true }
 
+aws-lc-rs = { version = "1", features = ["prebuilt-nasm"], optional = true }
+
 [dev-dependencies]
 # A Location's secret held in memory for the tests, presented by the
 # capability's stand-in, and never a production build (ADR-0044).
@@ -53,7 +55,7 @@ aws = { workspace = true, features = ["test-support"] }
 [features]
 # The code and its declaration: the transport guide's "The declaration",
 # module/core/capability/transport/doc/adding-a-transport.md.
-default = ["declaration", "aws/default", "dep:http", "dep:net", "dep:codec", "dep:serde_json"]
+default = ["declaration", "aws/default", "dep:http", "dep:net", "dep:codec", "dep:serde_json", "dep:aws-lc-rs"]
 # The declaration alone, the AWS crate's `access_key_id` among its settings.
 declaration = ["aws/declaration"]
 # HTTPS endpoints: the http technology's `tls`, off by default as there.
