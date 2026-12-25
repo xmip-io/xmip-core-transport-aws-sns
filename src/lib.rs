@@ -342,15 +342,25 @@ impl Transport for SnsTransport {
         let Some((delivery, sender)) = delivery else {
             return Ok(Vec::new());
         };
+        let Delivery::Notification {
+            topic_arn,
+            message_id,
+            ..
+        } = &delivery
+        else {
+            return Ok(Vec::new());
+        };
+        let record = (topic_arn.clone(), message_id.clone());
         let Some((origin, message)) = self.carried(delivery)? else {
             return Ok(Vec::new());
         };
         let reply = reply.ok_or_else(|| protocol_error("a notification answered unheard"))?;
-        Ok(vec![sender.on(Arrived::whole(
-            origin,
-            message,
-            reply.acknowledgement(server::verdict),
-        ))])
+        Ok(vec![
+            sender.on(
+                Arrived::whole(origin, message, reply.acknowledgement(server::verdict))
+                    .with_record(&["sns", &record.0, &record.1]),
+            ),
+        ])
     }
 
     fn sending(&self) -> transport::Sending {
@@ -572,6 +582,7 @@ mod tests {
         let first = arrived.remove(0);
         assert!(first.defers());
         assert!(!sns.is_finished(), "no answer before the verdict");
+        assert!(first.source_record().is_some());
         first.failed().expect("failed");
         let mut arrived = endpoint.receive().expect("again");
         assert_eq!(arrived.remove(0).taken().expect("taken").bytes, b"once");
