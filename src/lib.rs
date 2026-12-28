@@ -74,6 +74,8 @@ mod settings;
 #[cfg(feature = "default")]
 pub mod subscription;
 #[cfg(feature = "default")]
+mod trust;
+#[cfg(feature = "default")]
 mod verification;
 
 #[cfg(feature = "default")]
@@ -103,6 +105,8 @@ use transport::error::{Result, protocol_error};
 use transport::socket;
 #[cfg(feature = "default")]
 use transport::{Arrived, Directions, Taken, Transport};
+#[cfg(feature = "default")]
+use trust::Trusted;
 
 /// The largest message SNS carries: 256 KiB.
 #[cfg(feature = "default")]
@@ -119,7 +123,7 @@ pub struct SnsTransport {
     endpoint: String,
     region: String,
     topic_arn: String,
-    signing_key: Vec<u8>,
+    signing_keys: Trusted,
     access_key: String,
     bind: String,
     timeout: Option<Duration>,
@@ -166,7 +170,7 @@ impl SnsTransport {
             endpoint: endpoint.into(),
             region: region.to_string(),
             topic_arn: topic_arn.to_string(),
-            signing_key: Vec::new(),
+            signing_keys: Trusted::default(),
             access_key: String::new(),
             bind: "127.0.0.1:0".to_string(),
             timeout: None,
@@ -223,13 +227,15 @@ impl SnsTransport {
         Session::new(&self.region, self.admit.clone()).timing_out_after(self.timeout)
     }
 
-    /// Trust a vetted SNS signing public key (base64 PKCS#1 DER).
-    /// No delivery can supply or replace this key.
+    /// Trust the vetted SNS signing public keys `keys` names, separated by
+    /// commas: each base64 PKCS#1 DER, followed by ` until ` and an RFC 3339
+    /// date and time where it has an end. No delivery can supply or replace
+    /// one.
     ///
     /// # Errors
-    /// The configured public key cannot verify SNS signatures.
-    pub fn with_signing_key(mut self, key: &str) -> Result<Self> {
-        self.signing_key = verification::key(key)?;
+    /// Where one cannot verify SNS signatures, or its end does not read.
+    pub fn with_signing_keys(mut self, keys: &str) -> Result<Self> {
+        self.signing_keys = Trusted::read(keys)?;
         Ok(self)
     }
 
@@ -263,7 +269,9 @@ impl SnsTransport {
     }
 
     fn verified(&self, request: &net::http::Request) -> Result<Delivery> {
-        verification::delivery(request, &self.signing_key, &self.topic_arn, &self.endpoint)
+        let now = self.connections.clock().unix_timestamp_nanos();
+        let keys = (&self.signing_keys, now);
+        verification::delivery(request, keys, &self.topic_arn, &self.endpoint)
     }
 
     /// What a delivery carries: a notification's origin and message; a
@@ -370,6 +378,10 @@ impl Transport for SnsTransport {
         )
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("a notification is one request, its JSON read whole")
+    }
+
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         ceiling::within(outgoing.len(), ceiling(), "one SNS message carries")?;
         let bytes: &[u8] = &outgoing.gather()?;
@@ -399,7 +411,7 @@ mod tests {
         kept.set("partner-x.sns", xcore::SecretKind::Password, secret);
         let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", secret);
         SnsTransport::new(endpoint, "eu-north-1", TOPIC)
-            .with_signing_key(&verification::fixture_key().expect("public key"))
+            .with_signing_keys(&verification::fixture_key().expect("public key"))
             .expect("trusted")
             .with_access_key("AKID")
             .admitting(gate)

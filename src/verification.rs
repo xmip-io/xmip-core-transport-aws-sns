@@ -1,18 +1,12 @@
 //! Authenticate before accepting a notification or confirming a subscription.
 //! The operator provisions the key independently of the untrusted envelope.
 use crate::Delivery;
+use crate::trust::Trusted;
 use aws_lc_rs::{rsa, signature};
 use codec::{base64, percent::encode};
 use net::http::Request;
 use serde_json::Value;
 use transport::error::{Result, protocol_error};
-
-pub(super) fn key(text: &str) -> Result<Vec<u8>> {
-    let bytes = base64::decode(text)?;
-    signature::ParsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, &bytes)
-        .map_err(|cause| protocol_error(format!("invalid SNS signing public key: {cause}")))?;
-    Ok(bytes)
-}
 
 fn field<'a>(body: &'a Value, name: &str) -> Result<&'a str> {
     body.get(name)
@@ -56,7 +50,7 @@ fn canonical(body: &Value) -> Result<String> {
 
 pub(super) fn delivery(
     request: &Request,
-    key: &[u8],
+    (keys, now): (&Trusted, i128),
     topic: &str,
     endpoint: &str,
 ) -> Result<Delivery> {
@@ -76,9 +70,7 @@ pub(super) fn delivery(
         _ => return Err(protocol_error("unknown SNS signature version")),
     };
     let signature = base64::decode(field(&body, "Signature")?)?;
-    signature::UnparsedPublicKey::new(algorithm, key)
-        .verify(canonical(&body)?.as_bytes(), &signature)
-        .map_err(|cause| protocol_error(format!("SNS signature refused: {cause}")))?;
+    keys.verify(algorithm, canonical(&body)?.as_bytes(), &signature, now)?;
     match kind {
         "SubscriptionConfirmation" => {
             // Neither URL supplied by the sender becomes an outbound target.
@@ -168,8 +160,9 @@ mod tests {
             subscribe_url: "https://untrusted.invalid/".into(),
         };
         let request = crate::subscription::deliver("/", &offer).expect("offer");
-        let key = key(&fixture_key().expect("public key")).expect("trusted");
-        let verify = |r: &Request, topic| delivery(r, &key, topic, "https://configured.invalid");
+        let keys = Trusted::read(&fixture_key().expect("public key")).expect("trusted");
+        let endpoint = "https://configured.invalid";
+        let verify = |r: &Request, topic| delivery(r, (&keys, 0), topic, endpoint);
         assert!(verify(&request, "orders").is_err());
         let mut signed = signed(request).expect("signed");
         assert!(verify(&signed, "other").is_err());

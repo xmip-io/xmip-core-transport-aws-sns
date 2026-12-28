@@ -15,12 +15,28 @@ A Receive Location keeps its listener at its `listen` address, bound as its tran
 ### Receiving signed deliveries
 
 Provision the signing public key independently of incoming deliveries. Verify
-the certificate and its origin before extracting the public key. Update the
-key when the service rotates its certificate. Until then a new signing key
-will fail verification. Signature versions 1 and 2 use the SNS field order.
-A wrong topic, unsigned delivery or invalid signature receives HTTP 403.
-The listener continues serving other callers. Automatic certificate rotation
-remains open under problem 307.
+the certificate and its origin before extracting the public key. Signature
+versions 1 and 2 use the SNS field order. A wrong topic, unsigned delivery or
+invalid signature receives HTTP 403. The listener continues serving other
+callers.
+
+### Rotating the signing key
+
+`signing_public_key` trusts as many keys as it names, separated by commas. A
+key followed by `until` and an RFC 3339 date and time is trusted up to that
+moment on the node's clock; one with no end is trusted until it is removed.
+No key is fetched, so an offline site rotates the same way:
+
+1. **Stage.** When the service announces or shows a new signing certificate,
+   vet it and add its key beside the one in use:
+   `signing_public_key = "<old> until 2027-03-01T00:00:00Z, <new>"`. Deliveries
+   signed with either are taken.
+2. **Expire.** From that moment a delivery signed with the old key is answered
+   `403`, and its audit says until when the key was trusted.
+3. **Remove.** Take the old key out of the setting.
+
+A delivery signed with a key that was never staged is answered `403`, which
+SNS does not deliver again.
 
 ## Acknowledgement
 
@@ -48,7 +64,7 @@ No round trip is added: the answer is the one SNS always waited for, only later.
 | `region` | both | required | the AWS region requests are signed for |
 | `access_key_id` | both | optional | the access key ID requests are signed as |
 | `topic_arn` | both | required | the only topic admitted on receive and the default topic on send |
-| `signing_public_key` | receive | required | trusted RSA public key in base64 PKCS#1 DER, provisioned from the vetted SNS signing certificate |
+| `signing_public_key` | receive | required | the trusted RSA public keys, separated by commas: each base64 PKCS#1 DER from a vetted SNS signing certificate, then optionally `until` and an RFC 3339 date and time |
 | `listen` | receive | required | the host and port deliveries are listened for at |
 | `timeout` | both | optional | how long an endpoint that stops answering is waited on |
 

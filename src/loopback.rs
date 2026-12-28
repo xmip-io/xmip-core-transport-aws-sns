@@ -83,7 +83,7 @@ impl Loopback for SnsTransport {
     fn far_end(&self) -> Result<Box<dyn FarEnd>> {
         let transport = self
             .clone()
-            .with_signing_key(&crate::verification::fixture_key()?)?;
+            .with_signing_keys(&crate::verification::fixture_key()?)?;
         let mut session = self.session();
         let (subscription, subscription_address) = self.bind()?;
         Ok(Box::new(Listening::new(

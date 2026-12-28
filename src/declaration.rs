@@ -31,7 +31,9 @@ pub const SETTINGS: &Settings = &Settings {
             name: "signing_public_key",
             kind: Kind::Text,
             presence: Presence::Required,
-            meaning: "Trusted SNS signing RSA public key, base64 PKCS#1 DER.",
+            meaning: "The SNS signing RSA public keys trusted, separated by commas: each \
+                      base64 PKCS#1 DER, then, where it has an end, until and an RFC \
+                      3339 date and time.",
             applies: Applies::Receive,
         },
         Setting {

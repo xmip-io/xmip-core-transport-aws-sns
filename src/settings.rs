@@ -39,7 +39,7 @@ impl Configured for SnsTransport {
         if let Some(listen) = settings.optional_text("listen") {
             transport = transport
                 .listening_at(listen)
-                .with_signing_key(settings.text("signing_public_key"))?;
+                .with_signing_keys(settings.text("signing_public_key"))?;
         }
         Ok(transport)
     }
