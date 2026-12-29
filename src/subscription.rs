@@ -118,7 +118,7 @@ pub fn deliver(path: &str, delivery: &Delivery) -> Result<Request> {
         body: body.to_string().into_bytes(),
         ..Request::new("POST", path)
             .header("x-amz-sns-message-type", kind)
-            .header("Content-Type", "text/plain; charset=UTF-8")
+            .header(codec::header::CONTENT_TYPE, "text/plain; charset=UTF-8")
     })
 }
 
@@ -132,7 +132,8 @@ pub fn deliver(path: &str, delivery: &Delivery) -> Result<Request> {
 /// SNS does not retry a `4xx`.
 pub fn push(endpoint_url: &str, delivery: &Delivery, timeout: Option<Duration>) -> Result<()> {
     let endpoint = Endpoint::parse(endpoint_url)?;
-    let request = deliver(endpoint.path(), delivery)?.header("Host", &endpoint.authority());
+    let request =
+        deliver(endpoint.path(), delivery)?.header(codec::header::HOST, &endpoint.authority());
     let request = crate::verification::signed(request)?;
     let stream = endpoint::connect(&endpoint, timeout)?;
     let response = net::http::exchange(stream, &request)?;

@@ -102,7 +102,8 @@ impl Client {
     /// not be reached.
     pub fn confirm(&self, subscribe_url: &str) -> Result<String> {
         let endpoint = Endpoint::parse(subscribe_url)?;
-        let request = Request::new("GET", endpoint.path()).header("Host", &endpoint.authority());
+        let request =
+            Request::new("GET", endpoint.path()).header(codec::header::HOST, &endpoint.authority());
         let answer = judge(self.aws.fetch(&endpoint, &request)?)?;
         Ok(codec::xml::text(answer.text()?, "SubscriptionArn")?.unwrap_or_default())
     }

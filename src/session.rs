@@ -217,7 +217,7 @@ pub fn origin(topic_arn: &str, id: &str) -> String {
 fn answer(xml: impl fmt::Display) -> Response {
     Response {
         body: format!("<?xml version=\"1.0\"?>{xml}").into_bytes(),
-        ..Response::new(200).header("Content-Type", "text/xml")
+        ..Response::new(200).header(codec::header::CONTENT_TYPE, codec::mime::TEXT_XML)
     }
 }
 
