@@ -213,10 +213,8 @@ impl SnsTransport {
     /// it is made, in words (`http::signed::Signer::sign`).
     pub fn client(&self) -> Result<Client> {
         let presenting = self.presenting.clone();
-        let client = Client::new(&self.endpoint, &self.region, &self.access_key, presenting)?;
-        Ok(client
-            .sharing(self.connections.clone())
-            .timing_out_after(self.timeout))
+        Client::new(&self.endpoint, &self.region, &self.access_key, presenting)
+            .map(|client| client.kept(&self.connections, self.timeout))
     }
 
     /// A far end that admits each request through what this transport is

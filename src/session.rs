@@ -160,7 +160,7 @@ impl Session {
             );
         }
         let subscription_arn = format!("{topic_arn}:xmip-subscription");
-        let response = answer(format_args!(
+        let response = query::answer(format_args!(
             "<ConfirmSubscriptionResponse><ConfirmSubscriptionResult>\
              <SubscriptionArn>{}</SubscriptionArn>\
              </ConfirmSubscriptionResult></ConfirmSubscriptionResponse>",
@@ -190,7 +190,7 @@ impl Session {
         };
         let id = format!("{:08x}-xmip", self.next);
         self.next = following;
-        let response = answer(format_args!(
+        let response = query::answer(format_args!(
             "<PublishResponse><PublishResult><MessageId>{id}</MessageId>\
              </PublishResult></PublishResponse>"
         ));
@@ -211,14 +211,6 @@ impl Session {
 #[must_use]
 pub fn origin(topic_arn: &str, id: &str) -> String {
     format!("{topic_arn}#{id}")
-}
-
-/// `xml` behind its declaration, written once into the answer's body.
-fn answer(xml: impl fmt::Display) -> Response {
-    Response {
-        body: format!("<?xml version=\"1.0\"?>{xml}").into_bytes(),
-        ..Response::new(200).header(codec::header::CONTENT_TYPE, codec::mime::TEXT_XML)
-    }
 }
 
 fn refused(status: u16, code: &str, message: &str) -> (Event, Response) {
